@@ -40,6 +40,33 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+/// What a chunk wrote, and what it asked the engine to do.
+///
+/// The engine applies the requests itself: a chunk cannot reach the eqtb,
+/// and LuaTeX's `tex.enableprimitives` is a definition like any other.
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
+pub struct Output {
+    /// What the chunk wrote, in the order it wrote it.
+    pub chunks: Vec<Chunk>,
+    /// What `tex.enableprimitives` asked for, as `(prefix, name)`.
+    pub primitives: Vec<(String, String)>,
+}
+
+/// One thing a chunk wrote, and how LuaTeX reads it back.
+///
+/// `tex.print` and `tex.sprint` write into the input as a line of TeX:
+/// a backslash starts a control sequence and a letter is a letter.  `tex.write`
+/// writes characters, which LuaTeX turns into other characters -- that is
+/// why `\edef\y{\directlua{tex.write("a")}}` holds a catcode-12 `a` and
+/// `\pdftexcmds` compares its version with `\ltx@onelevel@sanitize`.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Chunk {
+    /// The bytes written.
+    pub text: Vec<u8>,
+    /// Whether they are other characters, as `tex.write` writes them.
+    pub other: bool,
+}
+
 /// Whether an interpreter is compiled in.
 #[must_use]
 pub const fn available() -> bool {

@@ -1,12 +1,25 @@
 //! What a chunk can do, and what a build without the interpreter says.
 
 use prelum_lua::{available, Error, Lua};
+#[cfg(feature = "lua")]
+use prelum_lua::Output;
+
+/// Everything the chunk wrote, in order.
+#[cfg(feature = "lua")]
+fn text(output: &Output) -> Vec<u8> {
+    output
+        .chunks
+        .iter()
+        .flat_map(|chunk| chunk.text.iter().copied())
+        .collect()
+}
 
 #[cfg(feature = "lua")]
 fn run(code: &str) -> Vec<u8> {
-    Lua::new()
+    let output = Lua::new()
         .run(code)
-        .unwrap_or_else(|error| panic!("{code} runs: {error}"))
+        .unwrap_or_else(|error| panic!("{code} runs: {error}"));
+    text(&output)
 }
 
 #[cfg(feature = "lua")]
@@ -38,7 +51,7 @@ fn an_argument_is_printed_the_way_lua_prints_it() {
 fn the_state_survives_a_chunk() {
     let lua = Lua::new();
     lua.run("n = 41").expect("the assignment runs");
-    assert_eq!(lua.run("tex.sprint(n + 1)").expect("the read runs"), b"42");
+    assert_eq!(text(&lua.run("tex.sprint(n + 1)").expect("the read runs")), b"42");
 }
 
 #[cfg(feature = "lua")]
@@ -58,11 +71,27 @@ fn a_syntax_error_is_a_raised_error_and_not_a_panic() {
     assert!(matches!(Lua::new().run("x ="), Err(Error::Raised(_))));
 }
 
+#[cfg(feature = "lua")]
+#[test]
+fn enableprimitives_hands_the_names_back() {
+    let output = Lua::new()
+        .run(r#"tex.enableprimitives("pgfutil@", {"luaescapestring"})"#)
+        .expect("the chunk runs");
+    assert_eq!(
+        output.primitives,
+        vec![("pgfutil@".to_string(), "luaescapestring".to_string())]
+    );
+    assert_eq!(text(&output), b"");
+}
+
 #[cfg(not(feature = "lua"))]
 #[test]
 fn a_build_without_the_feature_has_no_interpreter() {
     assert!(!available());
-    assert_eq!(Lua::new().run("tex.sprint(1)"), Err(Error::Unavailable));
+    assert!(matches!(
+        Lua::new().run("tex.sprint(1)"),
+        Err(Error::Unavailable)
+    ));
 }
 
 #[test]

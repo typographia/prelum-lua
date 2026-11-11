@@ -1,7 +1,7 @@
 //! The same interface with no interpreter behind it: a build without the
 //! `lua` feature, or one for `wasm32`, still compiles and still links.
 
-use crate::Error;
+use crate::{Error, Output};
 
 /// A Lua interpreter that is not there.
 ///
@@ -28,7 +28,7 @@ impl Lua {
     /// # Errors
     ///
     /// Always.
-    pub fn run(&self, _code: &str) -> Result<Vec<u8>, Error> {
+    pub fn run(&self, _code: &str) -> Result<Output, Error> {
         Err(Error::Unavailable)
     }
 }

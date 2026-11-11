@@ -1,11 +1,15 @@
 //! The interpreter itself: `mlua`, with Lua 5.4 compiled in.
 
 use core::cell::RefCell;
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use mlua::{Lua as State, LuaString};
 
-use crate::Error;
+use crate::{Chunk, Error, Output};
+
+
 
 /// The functions a chunk expects to find in `tex`.
 ///
@@ -18,32 +22,102 @@ use crate::Error;
 /// document (`tex.write` is `sprint` without expansion, and this engine
 /// reads the bytes the same way either way).
 const TEX_LIBRARY: &str = r#"
-local sink = ...
+local sink, enable, find = ...
 __prelum_sink = nil
 tex = tex or {}
-local function emit(value)
-  sink(tostring(value))
+-- One chunk per call, so the order the chunk wrote in is the order TeX
+-- reads.  `print` ends each argument with a line, `sprint` puts nothing
+-- between them, and `write` writes other characters (`tex.write`).
+local function emit(value, other)
+  sink(tostring(value), other and true or false)
+end
+-- `tex.enableprimitives(prefix, list)` defines \<prefix><primitive>; the
+-- names go back to the engine, which owns the eqtb.
+function tex.enableprimitives(prefix, names)
+  if type(names) == 'string' then
+    enable(prefix, names)
+  else
+    for i = 1, #names do
+      enable(prefix, names[i])
+    end
+  end
 end
 function tex.print(...)
+  local parts = {}
   for i = 1, select('#', ...) do
-    emit((select(i, ...)))
-    sink("\n")
+    parts[#parts + 1] = tostring((select(i, ...)))
+    parts[#parts + 1] = "\n"
   end
+  emit(table.concat(parts), false)
 end
 function tex.sprint(...)
+  local parts = {}
   for i = 1, select('#', ...) do
-    emit((select(i, ...)))
+    parts[#parts + 1] = tostring((select(i, ...)))
   end
+  emit(table.concat(parts), false)
 end
-tex.write = tex.sprint
+function tex.write(...)
+  local parts = {}
+  for i = 1, select('#', ...) do
+    parts[#parts + 1] = tostring((select(i, ...)))
+  end
+  emit(table.concat(parts), true)
+end
+-- LuaTeX finds a module the way it finds any file: through the TeX trees.
+-- The searcher below asks the host, which indexed them once, and loads what
+-- it found with `loadfile`; without it `require "pgf.gd.layered"` only looks
+-- at the current directory.
+table.insert(package.searchers, 2, function(name)
+  local path = find(name)
+  if not path then
+    return "\n\tno module '" .. name .. "' in the TeX trees"
+  end
+  local chunk, err = loadfile(path)
+  if not chunk then
+    error(err, 0)
+  end
+  return chunk, path
+end)
 "#;
 
 /// A Lua interpreter, holding the `tex` library.
+/// Every `.lua` file under `roots`, by its path inside the root.
+fn index(roots: &[PathBuf]) -> HashMap<String, PathBuf> {
+    let mut modules = HashMap::new();
+    for root in roots {
+        let mut stack = vec![root.clone()];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                if path.extension().is_none_or(|extension| extension != "lua") {
+                    continue;
+                }
+                if let Ok(name) = path.strip_prefix(root) {
+                    modules
+                        .entry(name.to_string_lossy().replace('\\', "/"))
+                        .or_insert(path);
+                }
+            }
+        }
+    }
+    modules
+}
+
 pub struct Lua {
     state: State,
     /// What the chunk wrote, in the order it wrote it.  Shared with the
     /// `sink` closure the library calls.
-    out: Rc<RefCell<Vec<u8>>>,
+    out: Rc<RefCell<Vec<Chunk>>>,
+    /// The primitives `tex.enableprimitives` asked for.
+    defined: Rc<RefCell<Vec<(String, String)>>>,
 }
 
 impl Default for Lua {
@@ -53,31 +127,77 @@ impl Default for Lua {
 }
 
 impl Lua {
-    /// A fresh interpreter, with `tex` bound.
+    /// A fresh interpreter, with `tex` bound and no module roots.
+    #[must_use]
+    pub fn new() -> Lua {
+        Lua::with_roots(&[])
+    }
+
+    /// A fresh interpreter that can `require` a module from `roots`.
+    ///
+    /// The roots are walked once, and every `.lua` under them is indexed by
+    /// its path inside the root; `require "a.b"` then finds `a/b.lua` or
+    /// `a/b/init.lua` wherever it sits.  That is the search a LuaTeX run
+    /// makes through the TeX trees, which is why `require "pgf.gd.layered"`
+    /// works there at all.
     ///
     /// # Panics
     ///
     /// Only when Lua cannot allocate its own state, which is a host failure
     /// and not a document's: nothing here reads the document.
     #[must_use]
-    pub fn new() -> Lua {
+    pub fn with_roots(roots: &[PathBuf]) -> Lua {
         let state = State::new();
-        let out = Rc::new(RefCell::new(Vec::new()));
+        let out: Rc<RefCell<Vec<Chunk>>> = Rc::new(RefCell::new(Vec::new()));
+        let defined = Rc::new(RefCell::new(Vec::new()));
         let sink = {
             let out = Rc::clone(&out);
             state
-                .create_function(move |_, bytes: LuaString| {
-                    out.borrow_mut().extend_from_slice(&bytes.as_bytes());
+                .create_function(move |_, (bytes, other): (LuaString, bool)| {
+                    out.borrow_mut().push(Chunk {
+                        text: bytes.as_bytes().to_vec(),
+                        other,
+                    });
                     Ok(())
                 })
                 .expect("a closure taking one string is a valid function")
         };
+        let enable = {
+            let defined = Rc::clone(&defined);
+            state
+                .create_function(move |_, (prefix, name): (LuaString, LuaString)| {
+                    let prefix = prefix.to_str()?;
+                    let name = name.to_str()?;
+                    defined
+                        .borrow_mut()
+                        .push((prefix.to_string(), name.to_string()));
+                    Ok(())
+                })
+                .expect("a closure taking two strings is a valid function")
+        };
+        let modules = index(roots);
+        let find = state
+            .create_function(move |_, name: LuaString| {
+                let Ok(name) = name.to_str() else {
+                    return Ok(None);
+                };
+                let stem = name.replace('.', "/");
+                let found = modules
+                    .get(&format!("{stem}.lua"))
+                    .or_else(|| modules.get(&format!("{stem}/init.lua")));
+                Ok(found.map(|path| path.to_string_lossy().into_owned()))
+            })
+            .expect("a closure taking one string is a valid function");
         state
             .load(TEX_LIBRARY)
             .set_name("=tex")
-            .call::<()>(sink)
+            .call::<()>((sink, enable, find))
             .expect("the tex library is the one this crate writes");
-        Lua { state, out }
+        Lua {
+            state,
+            out,
+            defined,
+        }
     }
 
     /// Run a chunk and take back what it wrote.
@@ -86,13 +206,17 @@ impl Lua {
     ///
     /// [`Error::Raised`] carries Lua's own message -- a syntax error, or a
     /// runtime one -- with the name `\directlua` and the line.
-    pub fn run(&self, code: &str) -> Result<Vec<u8>, Error> {
+    pub fn run(&self, code: &str) -> Result<Output, Error> {
         self.out.borrow_mut().clear();
+        self.defined.borrow_mut().clear();
         self.state
             .load(code)
             .set_name("\\directlua")
             .exec()
             .map_err(|error| Error::Raised(error.to_string()))?;
-        Ok(core::mem::take(&mut *self.out.borrow_mut()))
+        Ok(Output {
+            chunks: core::mem::take(&mut *self.out.borrow_mut()),
+            primitives: core::mem::take(&mut *self.defined.borrow_mut()),
+        })
     }
 }
