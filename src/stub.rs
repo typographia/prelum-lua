@@ -1,0 +1,34 @@
+//! The same interface with no interpreter behind it: a build without the
+//! `lua` feature, or one for `wasm32`, still compiles and still links.
+
+use crate::Error;
+
+/// A Lua interpreter that is not there.
+///
+/// The type exists so that a host can hold one without a `cfg` of its own;
+/// `run` reports [`Error::Unavailable`], and the engine reports the
+/// `\directlua` chunk as unrun.
+pub struct Lua;
+
+impl Default for Lua {
+    fn default() -> Lua {
+        Lua::new()
+    }
+}
+
+impl Lua {
+    /// Nothing to build, so nothing can fail.
+    #[must_use]
+    pub const fn new() -> Lua {
+        Lua
+    }
+
+    /// Always [`Error::Unavailable`].
+    ///
+    /// # Errors
+    ///
+    /// Always.
+    pub fn run(&self, _code: &str) -> Result<Vec<u8>, Error> {
+        Err(Error::Unavailable)
+    }
+}

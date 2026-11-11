@@ -1,0 +1,23 @@
+[package]
+name = "prelum-lua"
+description = "Lua for the LuaTeX personality: an optional, native-only interpreter."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+# `mlua` needs 1.88; the rest of the workspace is at 1.80, and the `lua`
+# feature is the only thing that raises it.
+rust-version = "1.88"
+
+[features]
+default = []
+# `mlua` links a C Lua, so the feature exists only where a C toolchain does.
+# On `wasm32` the crate still builds: `Lua::run` reports `Error::Unavailable`
+# and the engine treats `\directlua` as unsupported.
+lua = ["dep:mlua"]
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+mlua = { version = "0.12", features = ["lua54", "vendored"], optional = true }
+
+[lints]
+workspace = true
