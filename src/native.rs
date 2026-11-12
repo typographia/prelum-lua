@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use mlua::{Lua as State, LuaString};
 
-use crate::{Chunk, Error, Output};
+use crate::{BoxMove, Chunk, Error, Output};
 
 
 
@@ -22,7 +22,7 @@ use crate::{Chunk, Error, Output};
 /// document (`tex.write` is `sprint` without expansion, and this engine
 /// reads the bytes the same way either way).
 const TEX_LIBRARY: &str = r#"
-local sink, enable, find, find_file = ...
+local sink, enable, find, find_file, box_read, box_copy, box_write, box_clear = ...
 __prelum_sink = nil
 tex = tex or {}
 -- One chunk per call, so the order the chunk wrote in is the order TeX
@@ -63,6 +63,33 @@ function tex.write(...)
     parts[#parts + 1] = tostring((select(i, ...)))
   end
   emit(table.concat(parts), true)
+end
+-- `tex.box[n]` is a box register.  The eqtb is the engine's, so a chunk is
+-- handed an opaque handle and the move is reported: pgf's graph drawing
+-- copies a node's box out, keeps it in a Lua table, and puts it back later.
+local next_handle = 0
+tex.box = setmetatable({}, {
+  __index = function(_, register)
+    next_handle = next_handle + 1
+    box_read(register, next_handle)
+    return next_handle
+  end,
+  __newindex = function(_, register, handle)
+    if handle == nil then
+      box_clear(register)
+    else
+      box_write(register, handle)
+    end
+  end,
+})
+-- The one node operation pgf's binding needs: a handle for a copy.  A real
+-- node list is not what this engine has, but a copy is a copy.
+node = node or {}
+function node.copy_list(handle)
+  if handle == nil then return nil end
+  next_handle = next_handle + 1
+  box_copy(handle, next_handle)
+  return next_handle
 end
 -- pgf's Lua half asks the trees for a module by path, the way
 -- `kpse.find_file` does.
@@ -146,6 +173,8 @@ pub struct Lua {
     out: Rc<RefCell<Vec<Chunk>>>,
     /// The primitives `tex.enableprimitives` asked for.
     defined: Rc<RefCell<Vec<(String, String)>>>,
+    /// The box moves the chunk asked for, in order.
+    moved: Rc<RefCell<Vec<BoxMove>>>,
 }
 
 impl Default for Lua {
@@ -178,6 +207,7 @@ impl Lua {
         let state = State::new();
         let out: Rc<RefCell<Vec<Chunk>>> = Rc::new(RefCell::new(Vec::new()));
         let defined = Rc::new(RefCell::new(Vec::new()));
+        let moved: Rc<RefCell<Vec<BoxMove>>> = Rc::new(RefCell::new(Vec::new()));
         let sink = {
             let out = Rc::clone(&out);
             state
@@ -239,15 +269,43 @@ impl Lua {
                 })
                 .expect("a closure taking two strings is a valid function")
         };
+        let mut boxes = Vec::with_capacity(4);
+        for kind in 0..4u8 {
+            let moved = Rc::clone(&moved);
+            let function = state
+                .create_function(move |_, (a, b): (u32, Option<u32>)| {
+                    let handle = b.unwrap_or(0);
+                    let register = u16::try_from(a).unwrap_or(0);
+                    moved.borrow_mut().push(match kind {
+                        0 => BoxMove::Read { register, handle },
+                        1 => BoxMove::Copy { from: a, to: handle },
+                        2 => BoxMove::Write { register, handle },
+                        _ => BoxMove::Clear { register },
+                    });
+                    Ok(())
+                })
+                .expect("a closure taking two numbers is a valid function");
+            boxes.push(function);
+        }
         state
             .load(TEX_LIBRARY)
             .set_name("=tex")
-            .call::<()>((sink, enable, find, find_file))
+            .call::<()>((
+                sink,
+                enable,
+                find,
+                find_file,
+                boxes[0].clone(),
+                boxes[1].clone(),
+                boxes[2].clone(),
+                boxes[3].clone(),
+            ))
             .expect("the tex library is the one this crate writes");
         Lua {
             state,
             out,
             defined,
+            moved,
         }
     }
 
@@ -268,6 +326,7 @@ impl Lua {
         Ok(Output {
             chunks: core::mem::take(&mut *self.out.borrow_mut()),
             primitives: core::mem::take(&mut *self.defined.borrow_mut()),
+            boxes: core::mem::take(&mut *self.moved.borrow_mut()),
         })
     }
 }

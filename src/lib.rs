@@ -50,6 +50,26 @@ pub struct Output {
     pub chunks: Vec<Chunk>,
     /// What `tex.enableprimitives` asked for, as `(prefix, name)`.
     pub primitives: Vec<(String, String)>,
+    /// The box registers the chunk moved, in the order it moved them.
+    pub boxes: Vec<BoxMove>,
+}
+
+/// One move of a box register a chunk asked for.
+///
+/// The interpreter owns the boxes, so a chunk is given an opaque handle and
+/// the move is made once the chunk is done.  pgf's graph drawing needs
+/// exactly two moves -- copy a node's box out, put it back later -- and this
+/// is what carries them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BoxMove {
+    /// `tex.box[n]` was read into `handle`.
+    Read { register: u16, handle: u32 },
+    /// `node.copy_list(from)` is `to`.
+    Copy { from: u32, to: u32 },
+    /// `tex.box[n] = handle`.
+    Write { register: u16, handle: u32 },
+    /// `tex.box[n] = nil`.
+    Clear { register: u16 },
 }
 
 /// One thing a chunk wrote, and how LuaTeX reads it back.
