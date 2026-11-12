@@ -22,7 +22,7 @@ use crate::{Chunk, Error, Output};
 /// document (`tex.write` is `sprint` without expansion, and this engine
 /// reads the bytes the same way either way).
 const TEX_LIBRARY: &str = r#"
-local sink, enable, find = ...
+local sink, enable, find, find_file = ...
 __prelum_sink = nil
 tex = tex or {}
 -- One chunk per call, so the order the chunk wrote in is the order TeX
@@ -64,6 +64,26 @@ function tex.write(...)
   end
   emit(table.concat(parts), true)
 end
+-- pgf's Lua half asks the trees for a module by path, the way
+-- `kpse.find_file` does.
+kpse = {
+  find_file = function(name, kind) return find_file(name, kind) end,
+  lookup = function(name, kind) return find_file(name, kind) end,
+}
+-- `tex.extraprimitives` is how luatexbase learns which names to alias.
+-- Nothing here needs an alias -- the primitives a format uses are defined
+-- by name -- so the list is empty and honest.
+function tex.extraprimitives(...)
+  return {}
+end
+-- LuaTeX's log and terminal writer.  Nothing it writes is part of the
+-- page, so the calls are accepted and dropped: a package that logs must not
+-- fail for the want of a log.
+texio = {
+  write = function() end,
+  write_nl = function() end,
+  setescape = function() end,
+}
 -- LuaTeX finds a module the way it finds any file: through the TeX trees.
 -- The searcher below asks the host, which indexed them once, and loads what
 -- it found with `loadfile`; without it `require "pgf.gd.layered"` only looks
@@ -101,9 +121,17 @@ fn index(roots: &[PathBuf]) -> HashMap<String, PathBuf> {
                     continue;
                 }
                 if let Ok(name) = path.strip_prefix(root) {
-                    modules
-                        .entry(name.to_string_lossy().replace('\\', "/"))
-                        .or_insert(path);
+                    let name = name.to_string_lossy().replace('\\', "/");
+                    // TeX Live keeps a tree's Lua modules under a `lua/`
+                    // directory, and LuaTeX finds them by module name alone:
+                    // `pgf/gd/interface.lua` is
+                    // `graphdrawing/lua/pgf/gd/interface.lua` in the tree.
+                    if let Some((_, tail)) = name.rsplit_once("lua/") {
+                        modules
+                            .entry(tail.to_string())
+                            .or_insert_with(|| path.clone());
+                    }
+                    modules.entry(name).or_insert(path);
                 }
             }
         }
@@ -175,8 +203,10 @@ impl Lua {
                 })
                 .expect("a closure taking two strings is a valid function")
         };
-        let modules = index(roots);
-        let find = state
+        let modules = Rc::new(index(roots));
+        let find = {
+            let modules = Rc::clone(&modules);
+            state
             .create_function(move |_, name: LuaString| {
                 let Ok(name) = name.to_str() else {
                     return Ok(None);
@@ -187,11 +217,32 @@ impl Lua {
                     .or_else(|| modules.get(&format!("{stem}/init.lua")));
                 Ok(found.map(|path| path.to_string_lossy().into_owned()))
             })
-            .expect("a closure taking one string is a valid function");
+            .expect("a closure taking one string is a valid function")
+        };
+        // `kpse.find_file` is how pgf's Lua half asks the trees for a
+        // module by path -- `pgf/gd/trees` with kind `lua` -- so the same
+        // index answers, with the extension the caller said.
+        let find_file = {
+            let modules = modules.clone();
+            state
+                .create_function(move |_, (name, kind): (LuaString, Option<LuaString>)| {
+                    let Ok(name) = name.to_str() else {
+                        return Ok(None);
+                    };
+                    let kind = kind
+                        .and_then(|k| k.to_str().map(|k| k.to_string()).ok())
+                        .unwrap_or_else(|| "lua".to_string());
+                    let found = modules
+                        .get(name.as_ref() as &str)
+                        .or_else(|| modules.get(&format!("{name}.{kind}")));
+                    Ok(found.map(|path| path.to_string_lossy().into_owned()))
+                })
+                .expect("a closure taking two strings is a valid function")
+        };
         state
             .load(TEX_LIBRARY)
             .set_name("=tex")
-            .call::<()>((sink, enable, find))
+            .call::<()>((sink, enable, find, find_file))
             .expect("the tex library is the one this crate writes");
         Lua {
             state,
