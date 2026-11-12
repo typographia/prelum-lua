@@ -98,9 +98,15 @@ kpse = {
   lookup = function(name, kind) return find_file(name, kind) end,
 }
 -- `tex.init_rand` seeds LuaTeX's random generator; pgf.gd calls it before
--- a layout so that a graph comes out the same way twice.
+-- a layout so that a graph comes out the same way twice, and draws from
+-- `tex.uniform_rand` rather than Lua's generator so that a graph comes out
+-- the same way on every platform.
 function tex.init_rand(seed)
   math.randomseed(seed or 0)
+end
+function tex.uniform_rand(n)
+  if not n or n <= 0 then return 0 end
+  return math.random(0, math.floor(n) - 1)
 end
 -- `tex.extraprimitives` is how luatexbase learns which names to alias.
 -- Nothing here needs an alias -- the primitives a format uses are defined
