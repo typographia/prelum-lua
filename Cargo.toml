@@ -1,10 +1,10 @@
 [package]
 name = "prelum-lua"
 description = "Lua for the LuaTeX personality: an optional, native-only interpreter."
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-repository.workspace = true
+version = "0.0.1"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/typographia/prelum-lua"
 # `mlua` needs 1.88; the rest of the workspace is at 1.80, and the `lua`
 # feature is the only thing that raises it.
 rust-version = "1.88"
@@ -19,5 +19,8 @@ lua = ["dep:mlua"]
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 mlua = { version = "0.12", features = ["lua54", "vendored"], optional = true }
 
-[lints]
-workspace = true
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
