@@ -1,5 +1,5 @@
 //! The same interface with no interpreter behind it: a build without the
-//! `lua` feature, or one for `wasm32`, still compiles and still links.
+//! `lua` feature still compiles and still links.
 
 use crate::{Error, Output};
 
@@ -31,4 +31,8 @@ impl Lua {
     pub fn run(&self, _code: &str) -> Result<Output, Error> {
         Err(Error::Unavailable)
     }
+
+    /// Hand the interpreter the state a chunk may read.  Without an
+    /// interpreter there is nothing to hand it to, and nothing reads it.
+    pub fn prime(&mut self, _input: &crate::Input) {}
 }

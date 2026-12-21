@@ -5,11 +5,9 @@
 //! is the one part of a TeX run that is not TeX: pgf's `graphdrawing`
 //! library is Lua, and no amount of engine work replaces it.
 //!
-//! The interpreter is an external crate (`mlua`, with Lua 5.4 compiled in)
-//! behind the `lua` feature.  It links a C library, so the feature is
-//! native-only: a `wasm32` build compiles this crate with the same API and
-//! [`Error::Unavailable`] from `run`, which is what keeps the rest of the
-//! workspace building for the browser.
+//! The interpreter is an external crate (`piccolo`, a stackless Lua VM in
+//! pure Rust) behind the `lua` feature.  It links no C library, so the
+//! feature builds on every target, `wasm32` included.
 //!
 //! What the engine gets is deliberately small.  `tex.print`, `tex.sprint` and
 //! `tex.write` are bound, because they are how a chunk puts tokens back; the
@@ -21,8 +19,8 @@ use core::fmt;
 /// Why a chunk did not run.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Error {
-    /// Built without the `lua` feature, or for `wasm32`: there is no
-    /// interpreter to run the chunk in.
+    /// Built without the `lua` feature: there is no interpreter to run the
+    /// chunk in.
     Unavailable,
     /// The chunk raised.  The message is Lua's own, with the chunk name and
     /// the line it failed on.
@@ -52,6 +50,32 @@ pub struct Output {
     pub primitives: Vec<(String, String)>,
     /// The box registers the chunk moved, in the order it moved them.
     pub boxes: Vec<BoxMove>,
+    /// The token registers the chunk set, as `(register, text)`.  The engine
+    /// reads each text as `\toks<n>={text}` would read it, with the catcodes
+    /// in force, which is why the assignment happens after the chunk.
+    pub toks: Vec<(u16, String)>,
+    /// The machine facts the chunk read, as `(name, value)`, in the order it
+    /// read them.  `None` is an absence (an unset variable).  The engine
+    /// writes one line per read into the transcript.
+    pub reads: Vec<(String, Option<String>)>,
+}
+
+/// What the engine hands the interpreter before a chunk runs: the state a
+/// chunk may read but not change.
+///
+/// This is the read side of the same boundary `Output` is the write side of.
+/// A read cannot be deferred -- `tex.toks[0]` is a value inside the chunk --
+/// so the engine takes a snapshot first; a write is a request, and is
+/// applied afterwards.
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
+pub struct Input {
+    /// Token registers, as `\the\toks<n>` would print them, by number.
+    pub toks: Vec<(u16, String)>,
+    /// Machine facts a previous run recorded, by name (`os.clock`,
+    /// `os.time`, `os.getenv:NAME`).  `None` is a recorded absence.  A
+    /// primed interpreter answers from here instead of reading the machine,
+    /// which is how a run is replayed.
+    pub reads: Vec<(String, Option<String>)>,
 }
 
 /// One move of a box register a chunk asked for.
@@ -72,6 +96,20 @@ pub enum BoxMove {
     Clear { register: u16 },
 }
 
+/// Where the bytes a chunk wrote go.
+///
+/// `tex.print`, `tex.sprint` and `tex.write` write the input, which TeX reads
+/// back next.  `texio.write`, `texio.write_nl`, `io.write` and Lua's `print`
+/// write the transcript, the log and the terminal -- logging is a report, not
+/// source.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ChunkDestination {
+    /// The bytes are read back by TeX.
+    Input,
+    /// The bytes go to the log and the terminal.
+    Transcript,
+}
+
 /// One thing a chunk wrote, and how LuaTeX reads it back.
 ///
 /// `tex.print` and `tex.sprint` write into the input as a line of TeX:
@@ -85,22 +123,33 @@ pub struct Chunk {
     pub text: Vec<u8>,
     /// Whether they are other characters, as `tex.write` writes them.
     pub other: bool,
+    /// Where the bytes go: the input or the transcript.
+    pub destination: ChunkDestination,
 }
 
 /// Whether an interpreter is compiled in.
 #[must_use]
 pub const fn available() -> bool {
-    cfg!(all(feature = "lua", not(target_arch = "wasm32")))
+    cfg!(feature = "lua")
 }
 
-#[cfg(all(feature = "lua", not(target_arch = "wasm32")))]
+#[cfg(feature = "lua")]
+mod format;
+
+#[cfg(feature = "lua")]
 mod native;
 
-#[cfg(not(all(feature = "lua", not(target_arch = "wasm32"))))]
+#[cfg(feature = "lua")]
+mod pattern;
+
+#[cfg(feature = "lua")]
+mod stdlib;
+
+#[cfg(not(feature = "lua"))]
 mod stub;
 
-#[cfg(all(feature = "lua", not(target_arch = "wasm32")))]
+#[cfg(feature = "lua")]
 pub use native::Lua;
 
-#[cfg(not(all(feature = "lua", not(target_arch = "wasm32"))))]
+#[cfg(not(feature = "lua"))]
 pub use stub::Lua;

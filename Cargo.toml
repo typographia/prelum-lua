@@ -1,23 +1,21 @@
 [package]
 name = "prelum-lua"
-description = "Lua for the LuaTeX personality: an optional, native-only interpreter."
+description = "Lua for the LuaTeX personality: an optional interpreter."
 version = "0.0.1"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/typographia/prelum-lua"
-# `mlua` needs 1.88; the rest of the workspace is at 1.80, and the `lua`
-# feature is the only thing that raises it.
-rust-version = "1.88"
 
 [features]
 default = []
-# `mlua` links a C Lua, so the feature exists only where a C toolchain does.
-# On `wasm32` the crate still builds: `Lua::run` reports `Error::Unavailable`
-# and the engine treats `\directlua` as unsupported.
-lua = ["dep:mlua"]
+# The interpreter is `piccolo`, a stackless Lua VM in pure Rust: no C library
+# is linked, so the feature builds on every target, `wasm32` included.
+lua = ["dep:piccolo"]
 
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-mlua = { version = "0.12", features = ["lua54", "vendored"], optional = true }
+[dependencies]
+# master, not crates.io 0.3.3: the published release predates the `string`
+# and `table` stdlib rework the tex library needs.
+piccolo = { git = "https://github.com/kyren/piccolo", rev = "ce709eb1dae5c543cbc78e7e12bb80249d88c55f", optional = true }
 
 [lints.rust]
 unsafe_code = "forbid"
