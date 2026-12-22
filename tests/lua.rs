@@ -345,6 +345,142 @@ fn lua_tex_surface_is_there() {
     );
 }
 
+#[cfg(feature = "lua")]
+#[test]
+fn luatex_string_extensions_follow_the_reference() {
+    assert_eq!(
+        run(r#"local out = {} for b in string.bytes("AB") do out[#out + 1] = tostring(b) end tex.sprint(table.concat(out, ","))"#),
+        b"65,66"
+    );
+    assert_eq!(
+        run(r#"local out = {} for a, b in string.bytepairs("ABC") do out[#out + 1] = a .. ":" .. tostring(b) end tex.sprint(table.concat(out, ","))"#),
+        b"65:66,67:nil"
+    );
+    assert_eq!(
+        run(r#"local out = {} for c in string.characters("a" .. string.char(0xC3, 0xA9)) do out[#out + 1] = c end tex.sprint(#out, ",", out[1], ",", string.byte(out[2]), ",", string.byte(out[3]))"#),
+        b"3,a,195,169"
+    );
+    assert_eq!(
+        run(r#"local out = {} for a, b in string.characterpairs("ABC") do out[#out + 1] = a .. ":" .. b end tex.sprint(table.concat(out, ","))"#),
+        b"A:B,C:"
+    );
+    assert_eq!(
+        run(r#"local out = {} for c in string.utfcharacters("h" .. string.char(0xC3, 0xA9) .. string.char(255) .. "b") do out[#out + 1] = c end tex.sprint(#out, "|", out[2], "|", out[3] == string.char(0xEF, 0xBF, 0xBD), "|", out[4])"#),
+        "4|\u{e9}|true|b".as_bytes()
+    );
+    assert_eq!(
+        run(r#"local out = {} for v in string.utfvalues("h" .. string.char(0xC3, 0xA9)) do out[#out + 1] = tostring(v) end tex.sprint(table.concat(out, ","))"#),
+        b"104,233"
+    );
+    assert_eq!(
+        run(r#"local out = {} for v in string.utfvalues(string.char(255)) do out[#out + 1] = tostring(v) end tex.sprint(table.concat(out, ","))"#),
+        b"65533"
+    );
+    assert_eq!(
+        run(r#"tex.sprint(string.utfcharacter(72, 233))"#),
+        "H\u{e9}".as_bytes()
+    );
+    assert_eq!(
+        run(r#"tex.sprint(string.utfcharacter(0x110000, 65))"#),
+        b"A"
+    );
+    assert_eq!(
+        run(r#"local a, b = string.utfvalue("h" .. string.char(0xC3, 0xA9)) tex.sprint(a, ",", b)"#),
+        b"104,233"
+    );
+    assert_eq!(
+        run(r#"tex.sprint(string.utfvalue(string.char(0xF0, 0x9F, 0xA6, 0x80)))"#),
+        b"129408"
+    );
+    assert_eq!(
+        run(r#"tex.sprint(string.utflength("h" .. string.char(0xC3, 0xA9)))"#),
+        b"2"
+    );
+    assert_eq!(
+        run(r#"local t = string.bytetable("AB") tex.sprint(#t, ",", t[1], ",", t[2])"#),
+        b"2,65,66"
+    );
+    assert_eq!(
+        run(r#"tex.sprint(table.concat(string.explode("  a  b "), "|"))"#),
+        b"a|b"
+    );
+    assert_eq!(
+        run(r#"tex.sprint(table.concat(string.explode("  a  b ", " +"), "|"))"#),
+        b"a|b"
+    );
+    assert_eq!(
+        run(r#"tex.sprint(table.concat(string.explode("a:b:", ":"), "|"))"#),
+        b"a|b|"
+    );
+    assert_eq!(
+        run(r#"tex.sprint(table.concat(string.explode("ab", ""), "|"))"#),
+        b"a|b"
+    );
+    assert_eq!(
+        run(r#"local t = string.explode("") tex.sprint(#t, ",", t[1] == "")"#),
+        b"1,true"
+    );
+}
+
+#[cfg(feature = "lua")]
+#[test]
+fn tex_output_catcode_tables_and_token_text() {
+    let output = Lua::new()
+        .run(r#"tex.sprint(-2, "a b")"#)
+        .expect("the chunk runs");
+    assert_eq!(text(&output), b"a b");
+    assert!(output.chunks[0].other);
+
+    let output = Lua::new()
+        .run(r#"tex.sprint(-1, "x")"#)
+        .expect("the chunk runs");
+    assert_eq!(text(&output), b"x");
+    assert!(!output.chunks[0].other);
+
+    let output = Lua::new()
+        .run(r#"tex.print(-2, "a", "b")"#)
+        .expect("the chunk runs");
+    assert_eq!(text(&output), b"a\nb\n");
+    assert!(output.chunks.iter().all(|chunk| chunk.other));
+
+    assert_eq!(run(r#"tex.sprint(-2)"#), b"-2");
+
+    let output = Lua::new()
+        .run(r#"tex.cprint(12, "a b")"#)
+        .expect("the chunk runs");
+    assert_eq!(text(&output), b"a b");
+    assert!(output.chunks[0].other);
+    assert_eq!(run(r#"tex.cprint(12, {"a", 1})"#), b"a1");
+
+    let output = Lua::new()
+        .run(r#"tex.tprint({-2, "a b"}, {12, "c"})"#)
+        .expect("the chunk runs");
+    assert_eq!(text(&output), b"a bc");
+    assert_eq!(output.chunks.len(), 2);
+    assert!(output.chunks.iter().all(|chunk| chunk.other));
+
+    let output = Lua::new()
+        .run(r#"tex.sprint(-2, token.create(string.byte('{')), "x", token.create(string.byte('}')))"#)
+        .expect("the chunk runs");
+    assert_eq!(text(&output), b"{x}");
+    assert_eq!(output.chunks.len(), 3);
+    assert!(!output.chunks[0].other);
+    assert!(output.chunks[1].other);
+    assert!(!output.chunks[2].other);
+    assert_eq!(run(r#"tex.sprint(token.create("foo"))"#), b"\\foo");
+}
+
+#[cfg(feature = "lua")]
+#[test]
+fn texio_combined_target_and_single_argument_text() {
+    assert_eq!(
+        transcript_of(r#"texio.write_nl("term and log", "msg")"#),
+        b"msg\n"
+    );
+    assert_eq!(transcript_of(r#"texio.write_nl("log")"#), b"log\n");
+    assert_eq!(transcript_of(r#"texio.write("none")"#), b"none");
+}
+
 // ---------------------------------------------------------------------------
 // The obligations of `spec/lua.allium`, named as
 // `tools/check-obligations.py spec/lua.allium crates/prelum-lua/tests` asks.

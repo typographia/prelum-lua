@@ -12,7 +12,7 @@
 //! the machine's zone.  A document that asks for a file is asking the host,
 //! and the host's answer is `kpse`/`loadfile`.
 
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 use std::path::Path;
 use std::rc::Rc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -54,6 +54,7 @@ pub(crate) fn install<'gc>(
         .expect("piccolo defines the string library");
     crate::pattern::register(ctx, string);
     crate::format::register(ctx, string);
+    install_string_extensions(ctx, string);
 
     let utf8 = utf8_library(ctx);
     ctx.set_global("utf8", utf8);
@@ -1021,4 +1022,419 @@ fn encode(code: u32, out: &mut Vec<u8>) {
     }
     buffer[8 - count] = ((!mask << 1) | value) as u8;
     out.extend_from_slice(&buffer[8 - count..]);
+}
+
+
+fn checked_string<'gc>(
+    ctx: Context<'gc>,
+    args: &[Value<'gc>],
+    index: usize,
+    name: &str,
+) -> Result<Vec<u8>, Error<'gc>> {
+    match args.get(index) {
+        Some(Value::String(text)) => Ok(text.as_bytes().to_vec()),
+        Some(Value::Integer(number)) => Ok(number.to_string().into_bytes()),
+        Some(Value::Number(number)) => Ok(number.to_string().into_bytes()),
+        _ => Err(format!(
+            "bad argument #{} to '{}' (string expected)",
+            index + 1,
+            name
+        )
+        .into_value(ctx)
+        .into()),
+    }
+}
+
+fn value_to_integer(value: Value<'_>) -> i64 {
+    match value {
+        Value::Integer(number) => number,
+        Value::Number(number) => number as i64,
+        Value::String(text) => String::from_utf8_lossy(text.as_bytes())
+            .trim()
+            .parse()
+            .unwrap_or(0),
+        Value::Boolean(flag) => i64::from(flag),
+        _ => 0,
+    }
+}
+
+fn utf_character_at(bytes: &[u8], at: usize) -> (usize, Vec<u8>) {
+    const MASKS: [u8; 4] = [0x80, 0xE0, 0xF0, 0xF8];
+    const EQUALS: [u8; 4] = [0x00, 0xC0, 0xE0, 0xF0];
+    const REPLACEMENT: [u8; 3] = [0xEF, 0xBF, 0xBD];
+    let first = bytes[at];
+    for (width, (&mask, &equal)) in MASKS.iter().zip(EQUALS.iter()).enumerate() {
+        if first & mask == equal {
+            let len = width + 1;
+            if at + len > bytes.len() {
+                return (bytes.len(), REPLACEMENT.to_vec());
+            }
+            for offset in 1..len {
+                if bytes[at + offset] & 0xC0 != 0x80 {
+                    return (at + offset, REPLACEMENT.to_vec());
+                }
+            }
+            return (at + len, bytes[at..at + len].to_vec());
+        }
+    }
+    (at + 1, REPLACEMENT.to_vec())
+}
+
+fn utf_value_step(bytes: &[u8], at: usize) -> (usize, u32) {
+    let first = u32::from(bytes[at]);
+    if first < 0x80 {
+        return (at + 1, first);
+    }
+    if first >= 0xF0 {
+        if at + 3 < bytes.len()
+            && bytes[at + 1] >= 0x80
+            && bytes[at + 2] >= 0x80
+            && bytes[at + 3] >= 0x80
+        {
+            let j = u32::from(bytes[at + 1]) - 128;
+            let k = u32::from(bytes[at + 2]) - 128;
+            let l = u32::from(bytes[at + 3]) - 128;
+            return (
+                at + 4,
+                (((first - 0xF0) * 64 + j) * 64 + k) * 64 + l,
+            );
+        }
+        return (at + 1, 0xFFFD);
+    }
+    if first >= 0xE0 {
+        if at + 2 < bytes.len() && bytes[at + 1] >= 0x80 && bytes[at + 2] >= 0x80 {
+            let j = u32::from(bytes[at + 1]) - 128;
+            let k = u32::from(bytes[at + 2]) - 128;
+            return (at + 3, (first - 0xE0) * 64 * 64 + j * 64 + k);
+        }
+        return (at + 1, 0xFFFD);
+    }
+    if first >= 0xC0 {
+        if at + 1 < bytes.len() && bytes[at + 1] >= 0x80 {
+            let j = u32::from(bytes[at + 1]) - 128;
+            return (at + 2, (first - 0xC0) * 64 + j);
+        }
+        return (at + 1, 0xFFFD);
+    }
+    (at + 1, 0xFFFD)
+}
+
+fn install_string_extensions<'gc>(ctx: Context<'gc>, string: Table<'gc>) {
+    string.set_field(
+        ctx,
+        "bytes",
+        Callback::from_fn(&ctx, |ctx, _, mut stack| {
+            let args: Vec<Value> = stack.drain(..).collect();
+            let bytes = checked_string(ctx, &args, 0, "bytes")?;
+            let position = Rc::new(Cell::new(0usize));
+            let iterator = Callback::from_fn(&ctx, move |_, _, mut stack| {
+                let _: Vec<Value> = stack.drain(..).collect();
+                let at = position.get();
+                if at >= bytes.len() {
+                    stack.push_back(Value::Nil);
+                    return Ok(CallbackReturn::Return);
+                }
+                position.set(at + 1);
+                stack.push_back(Value::Integer(i64::from(bytes[at])));
+                Ok(CallbackReturn::Return)
+            });
+            stack.push_back(iterator.into_value(ctx));
+            Ok(CallbackReturn::Return)
+        }),
+    );
+    string.set_field(
+        ctx,
+        "bytepairs",
+        Callback::from_fn(&ctx, |ctx, _, mut stack| {
+            let args: Vec<Value> = stack.drain(..).collect();
+            let bytes = checked_string(ctx, &args, 0, "bytepairs")?;
+            let position = Rc::new(Cell::new(0usize));
+            let iterator = Callback::from_fn(&ctx, move |_, _, mut stack| {
+                let _: Vec<Value> = stack.drain(..).collect();
+                let at = position.get();
+                if at >= bytes.len() {
+                    stack.push_back(Value::Nil);
+                    return Ok(CallbackReturn::Return);
+                }
+                stack.push_back(Value::Integer(i64::from(bytes[at])));
+                if at + 1 < bytes.len() {
+                    stack.push_back(Value::Integer(i64::from(bytes[at + 1])));
+                    position.set(at + 2);
+                } else {
+                    stack.push_back(Value::Nil);
+                    position.set(at + 1);
+                }
+                Ok(CallbackReturn::Return)
+            });
+            stack.push_back(iterator.into_value(ctx));
+            Ok(CallbackReturn::Return)
+        }),
+    );
+    string.set_field(
+        ctx,
+        "characters",
+        Callback::from_fn(&ctx, |ctx, _, mut stack| {
+            let args: Vec<Value> = stack.drain(..).collect();
+            let bytes = checked_string(ctx, &args, 0, "characters")?;
+            let position = Rc::new(Cell::new(0usize));
+            let iterator = Callback::from_fn(&ctx, move |ctx, _, mut stack| {
+                let _: Vec<Value> = stack.drain(..).collect();
+                let at = position.get();
+                if at >= bytes.len() {
+                    stack.push_back(Value::Nil);
+                    return Ok(CallbackReturn::Return);
+                }
+                position.set(at + 1);
+                stack.push_back(ctx.intern(&bytes[at..at + 1]).into_value(ctx));
+                Ok(CallbackReturn::Return)
+            });
+            stack.push_back(iterator.into_value(ctx));
+            Ok(CallbackReturn::Return)
+        }),
+    );
+    string.set_field(
+        ctx,
+        "characterpairs",
+        Callback::from_fn(&ctx, |ctx, _, mut stack| {
+            let args: Vec<Value> = stack.drain(..).collect();
+            let bytes = checked_string(ctx, &args, 0, "characterpairs")?;
+            let position = Rc::new(Cell::new(0usize));
+            let iterator = Callback::from_fn(&ctx, move |ctx, _, mut stack| {
+                let _: Vec<Value> = stack.drain(..).collect();
+                let at = position.get();
+                if at >= bytes.len() {
+                    stack.push_back(Value::Nil);
+                    return Ok(CallbackReturn::Return);
+                }
+                stack.push_back(ctx.intern(&bytes[at..at + 1]).into_value(ctx));
+                if at + 1 < bytes.len() {
+                    stack.push_back(ctx.intern(&bytes[at + 1..at + 2]).into_value(ctx));
+                    position.set(at + 2);
+                } else {
+                    stack.push_back(ctx.intern(b"").into_value(ctx));
+                    position.set(at + 1);
+                }
+                Ok(CallbackReturn::Return)
+            });
+            stack.push_back(iterator.into_value(ctx));
+            Ok(CallbackReturn::Return)
+        }),
+    );
+    string.set_field(
+        ctx,
+        "utfcharacters",
+        Callback::from_fn(&ctx, |ctx, _, mut stack| {
+            let args: Vec<Value> = stack.drain(..).collect();
+            let bytes = checked_string(ctx, &args, 0, "utfcharacters")?;
+            let position = Rc::new(Cell::new(0usize));
+            let iterator = Callback::from_fn(&ctx, move |ctx, _, mut stack| {
+                let _: Vec<Value> = stack.drain(..).collect();
+                let at = position.get();
+                if at >= bytes.len() {
+                    stack.push_back(Value::Nil);
+                    return Ok(CallbackReturn::Return);
+                }
+                let (next, text) = utf_character_at(&bytes, at);
+                position.set(next);
+                stack.push_back(ctx.intern(&text).into_value(ctx));
+                Ok(CallbackReturn::Return)
+            });
+            stack.push_back(iterator.into_value(ctx));
+            Ok(CallbackReturn::Return)
+        }),
+    );
+    string.set_field(
+        ctx,
+        "utfvalues",
+        Callback::from_fn(&ctx, |ctx, _, mut stack| {
+            let args: Vec<Value> = stack.drain(..).collect();
+            let bytes = checked_string(ctx, &args, 0, "utfvalues")?;
+            let position = Rc::new(Cell::new(0usize));
+            let iterator = Callback::from_fn(&ctx, move |_, _, mut stack| {
+                let _: Vec<Value> = stack.drain(..).collect();
+                let at = position.get();
+                if at >= bytes.len() {
+                    stack.push_back(Value::Nil);
+                    return Ok(CallbackReturn::Return);
+                }
+                let (next, value) = utf_value_step(&bytes, at);
+                position.set(next);
+                stack.push_back(Value::Integer(i64::from(value)));
+                Ok(CallbackReturn::Return)
+            });
+            stack.push_back(iterator.into_value(ctx));
+            Ok(CallbackReturn::Return)
+        }),
+    );
+    string.set_field(
+        ctx,
+        "utfcharacter",
+        Callback::from_fn(&ctx, |ctx, _, mut stack| {
+            let args: Vec<Value> = stack.drain(..).collect();
+            let mut out = Vec::new();
+            for value in args {
+                let code = value_to_integer(value);
+                let Some(code) = u32::try_from(code)
+                    .ok()
+                    .filter(|code| *code <= MAX_UNICODE)
+                else {
+                    continue;
+                };
+                encode(code, &mut out);
+            }
+            stack.push_back(ctx.intern(&out).into_value(ctx));
+            Ok(CallbackReturn::Return)
+        }),
+    );
+    string.set_field(
+        ctx,
+        "utfvalue",
+        Callback::from_fn(&ctx, |ctx, _, mut stack| {
+            let args: Vec<Value> = stack.drain(..).collect();
+            let bytes = checked_string(ctx, &args, 0, "utfvalue")?;
+            let mut at = 0usize;
+            while at < bytes.len() {
+                let first = bytes[at];
+                if first < 0x80 {
+                    stack.push_back(Value::Integer(i64::from(first)));
+                    at += 1;
+                } else if first >= 0xF0 {
+                    if at + 3 < bytes.len()
+                        && bytes[at + 1] >= 0x80
+                        && bytes[at + 2] >= 0x80
+                        && bytes[at + 3] >= 0x80
+                    {
+                        let j = u32::from(bytes[at + 1]) - 128;
+                        let k = u32::from(bytes[at + 2]) - 128;
+                        let l = u32::from(bytes[at + 3]) - 128;
+                        let value = (((u32::from(first) - 0xF0) * 64 + j) * 64 + k) * 64 + l;
+                        stack.push_back(Value::Integer(i64::from(value)));
+                    }
+                    at += 4;
+                } else if first >= 0xE0 {
+                    if at + 2 < bytes.len()
+                        && bytes[at + 1] >= 0x80
+                        && bytes[at + 2] >= 0x80
+                    {
+                        let j = u32::from(bytes[at + 1]) - 128;
+                        let k = u32::from(bytes[at + 2]) - 128;
+                        let value = (u32::from(first) - 0xE0) * 64 * 64 + j * 64 + k;
+                        stack.push_back(Value::Integer(i64::from(value)));
+                    }
+                    at += 3;
+                } else if first >= 0xC0 {
+                    if at + 1 < bytes.len() && bytes[at + 1] >= 0x80 {
+                        let j = u32::from(bytes[at + 1]) - 128;
+                        let value = (u32::from(first) - 0xC0) * 64 + j;
+                        stack.push_back(Value::Integer(i64::from(value)));
+                    }
+                    at += 2;
+                } else {
+                    at += 1;
+                }
+            }
+            Ok(CallbackReturn::Return)
+        }),
+    );
+    string.set_field(
+        ctx,
+        "utflength",
+        Callback::from_fn(&ctx, |ctx, _, mut stack| {
+            let args: Vec<Value> = stack.drain(..).collect();
+            let bytes = checked_string(ctx, &args, 0, "utflength")?;
+            let mut at = 0usize;
+            let mut count = 0i64;
+            while at < bytes.len() {
+                let first = bytes[at];
+                if first < 0x80 {
+                    at += 1;
+                } else if first >= 0xF0 {
+                    at += 4;
+                } else if first >= 0xE0 {
+                    at += 3;
+                } else if first >= 0xC0 {
+                    at += 2;
+                } else {
+                    at += 1;
+                }
+                count += 1;
+            }
+            stack.push_back(Value::Integer(count));
+            Ok(CallbackReturn::Return)
+        }),
+    );
+    string.set_field(
+        ctx,
+        "bytetable",
+        Callback::from_fn(&ctx, |ctx, _, mut stack| {
+            let args: Vec<Value> = stack.drain(..).collect();
+            let bytes = checked_string(ctx, &args, 0, "bytetable")?;
+            let table = Table::new(&ctx);
+            for (index, byte) in bytes.iter().enumerate() {
+                let _ = table.set_raw(
+                    &ctx,
+                    Value::Integer(index as i64 + 1),
+                    Value::Integer(i64::from(*byte)),
+                );
+            }
+            stack.push_back(table.into_value(ctx));
+            Ok(CallbackReturn::Return)
+        }),
+    );
+    string.set_field(
+        ctx,
+        "explode",
+        Callback::from_fn(&ctx, |ctx, _, mut stack| {
+            let args: Vec<Value> = stack.drain(..).collect();
+            let bytes = checked_string(ctx, &args, 0, "explode")?;
+            let joiner = match args.get(1) {
+                None | Some(Value::Nil) => b" +".to_vec(),
+                Some(_) => checked_string(ctx, &args, 1, "explode")?,
+            };
+            let mut parts: Vec<Vec<u8>> = Vec::new();
+            if bytes.is_empty() {
+                parts.push(Vec::new());
+            } else if joiner.is_empty() {
+                for byte in &bytes {
+                    parts.push(vec![*byte]);
+                }
+            } else {
+                let separator = joiner[0];
+                let multiple = joiner.get(1) == Some(&b'+');
+                let mut start = 0usize;
+                if multiple {
+                    while start < bytes.len() && bytes[start] == separator {
+                        start += 1;
+                    }
+                }
+                let mut part_start = start;
+                let mut at = start;
+                while at < bytes.len() {
+                    if bytes[at] == separator {
+                        parts.push(bytes[part_start..at].to_vec());
+                        if multiple {
+                            while at + 1 < bytes.len() && bytes[at + 1] == separator {
+                                at += 1;
+                            }
+                        }
+                        part_start = at + 1;
+                    }
+                    at += 1;
+                }
+                if !(multiple && part_start == bytes.len()) {
+                    parts.push(bytes[part_start..].to_vec());
+                }
+            }
+            let table = Table::new(&ctx);
+            for (index, part) in parts.iter().enumerate() {
+                let _ = table.set_raw(
+                    &ctx,
+                    Value::Integer(index as i64 + 1),
+                    ctx.intern(part).into_value(ctx),
+                );
+            }
+            stack.push_back(table.into_value(ctx));
+            Ok(CallbackReturn::Return)
+        }),
+    );
 }

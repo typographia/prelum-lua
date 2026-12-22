@@ -1948,7 +1948,29 @@ fn install_helpers<'gc>(ctx: Context<'gc>, tex: Table<'gc>, state: &Rc<TexState>
             );
         }
     }
-    let _ = ctx;
+    let meta = Table::new(&ctx);
+    meta.set_field(
+        ctx,
+        "__index",
+        Callback::from_fn(&ctx, {
+            let state = Rc::clone(state);
+            move |ctx, _, mut stack| {
+                let args = args_of(&mut stack);
+                let key = args.get(1).copied().and_then(string_of);
+                let value = match key {
+                    Some(key) => state
+                        .host
+                        .borrow_mut()
+                        .tex_get_named(&key)
+                        .map_or(Value::Nil, |value| tex_value_to_lua(ctx, value)),
+                    None => Value::Nil,
+                };
+                stack.push_back(value);
+                Ok(CallbackReturn::Return)
+            }
+        }),
+    );
+    tex.set_metatable(&ctx, Some(meta));
 }
 
 /// Install the LuaTeX `tex` extensions over the table `TEX_LIBRARY` built.

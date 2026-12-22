@@ -53,8 +53,50 @@ tex = tex or {}
 -- One chunk per call, so the order the chunk wrote in is the order TeX
 -- reads.  `print` ends each argument with a line, `sprint` puts nothing
 -- between them, and `write` writes other characters (`tex.write`).
-local function emit(value, other, to_transcript)
-  sink(tostring(value), other and true or false, to_transcript and true or false)
+local function value_text(value)
+  if type(value) == 'userdata' and token and token._prelum_text then
+    local text = token._prelum_text(value)
+    if text ~= nil then return text, true end
+  end
+  return tostring(value), false
+end
+local function emit(text, other, to_transcript)
+  sink(text, other and true or false, to_transcript and true or false)
+end
+local function emit_segments(segments, other, to_transcript)
+  local buffer = {}
+  local buffer_token = nil
+  local function flush()
+    if #buffer > 0 then
+      local flag = other
+      if buffer_token then flag = false end
+      sink(table.concat(buffer), flag and true or false, to_transcript and true or false)
+      buffer = {}
+      buffer_token = nil
+    end
+  end
+  for i = 1, #segments do
+    local segment = segments[i]
+    local token_flag = segment[2] and true or false
+    if #buffer > 0 and token_flag ~= buffer_token then flush() end
+    buffer_token = token_flag
+    buffer[#buffer + 1] = segment[1]
+  end
+  flush()
+  if #segments == 0 then
+    sink("", other and true or false, to_transcript and true or false)
+  end
+end
+local function output_selector(default_other, ...)
+  local count = select('#', ...)
+  local first = select(1, ...)
+  local other = default_other
+  local start = 1
+  if count > 1 and type(first) == 'number' and first < 0 then
+    other = (first == -2)
+    start = 2
+  end
+  return other, start, count
 end
 -- `tex.enableprimitives(prefix, list)` defines \<prefix><primitive>; the
 -- names go back to the engine, which owns the eqtb.
@@ -68,26 +110,31 @@ function tex.enableprimitives(prefix, names)
   end
 end
 function tex.print(...)
-  local parts = {}
-  for i = 1, select('#', ...) do
-    parts[#parts + 1] = tostring((select(i, ...)))
-    parts[#parts + 1] = "\n"
+  local other, start, count = output_selector(false, ...)
+  local segments = {}
+  for i = start, count do
+    local text, is_token = value_text((select(i, ...)))
+    segments[#segments + 1] = {text, is_token}
+    segments[#segments + 1] = {"\n", false}
   end
-  emit(table.concat(parts), false, false)
+  emit_segments(segments, other, false)
 end
 function tex.sprint(...)
-  local parts = {}
-  for i = 1, select('#', ...) do
-    parts[#parts + 1] = tostring((select(i, ...)))
+  local other, start, count = output_selector(false, ...)
+  local segments = {}
+  for i = start, count do
+    local text, is_token = value_text((select(i, ...)))
+    segments[#segments + 1] = {text, is_token}
   end
-  emit(table.concat(parts), false, false)
+  emit_segments(segments, other, false)
 end
 function tex.write(...)
-  local parts = {}
+  local segments = {}
   for i = 1, select('#', ...) do
-    parts[#parts + 1] = tostring((select(i, ...)))
+    local text, is_token = value_text((select(i, ...)))
+    segments[#segments + 1] = {text, is_token}
   end
-  emit(table.concat(parts), true, false)
+  emit_segments(segments, true, false)
 end
 -- `tex.box[n]` is a box register.  The eqtb is the engine's, so a chunk is
 -- handed an opaque handle and the move is reported: pgf's graph drawing
@@ -132,47 +179,51 @@ end
 -- input chunk here carries only "normal" or "other" characters, so catcode
 -- 12 maps to the `other` path and every other catcode to the input path.
 function tex.cprint(catcode, ...)
-  local parts = {}
+  local cat = tonumber(catcode)
+  local other = true
+  if cat ~= nil and cat >= 0 and cat <= 15 then
+    other = (cat == 12)
+  end
+  local segments = {}
   local count = select('#', ...)
-  for i = 1, count do
-    local value = select(i, ...)
-    if type(value) == 'table' then
-      local start = 1
-      if type(value[1]) == 'number' then
-        catcode = value[1]
-        start = 2
-      end
-      for j = start, #value do
-        parts[#parts + 1] = tostring(value[j])
-      end
-    else
-      parts[#parts + 1] = tostring(value)
+  if type((select(1, ...))) == 'table' then
+    local values = select(1, ...)
+    local index = 1
+    while values[index] ~= nil do
+      local text, is_token = value_text(values[index])
+      segments[#segments + 1] = {text, is_token}
+      index = index + 1
+    end
+  else
+    for i = 1, count do
+      local text, is_token = value_text((select(i, ...)))
+      segments[#segments + 1] = {text, is_token}
     end
   end
-  emit(table.concat(parts), catcode == 12, false)
+  emit_segments(segments, other, false)
 end
 -- `tex.tprint` prints a list of token tables as input; the table's first
 -- numeric slot, when present, is its catcode.
 function tex.tprint(...)
-  local parts = {}
-  local other = false
   for i = 1, select('#', ...) do
     local value = select(i, ...)
-    if type(value) == 'table' then
-      local start = 1
-      if type(value[1]) == 'number' then
-        local catcode = value[1]
-        other = (catcode == 12)
-        start = 2
-      end
-      for j = start, #value do
-        parts[#parts + 1] = tostring(value[j])
-      end
-    else
-      parts[#parts + 1] = tostring(value)
+    if type(value) ~= 'table' then
+      error("no string to print", 2)
     end
+    local start = 1
+    local other = false
+    if type(value[1]) == 'number' then
+      local selector = value[1]
+      other = (selector == -2 or selector == 12)
+      start = 2
+    end
+    local segments = {}
+    for j = start, #value do
+      local text, is_token = value_text(value[j])
+      segments[#segments + 1] = {text, is_token}
+    end
+    emit_segments(segments, other, false)
   end
-  emit(table.concat(parts), other, false)
 end
 -- The one node operation pgf's binding needs: a handle for a copy.  A real
 -- node list is not what this engine has, but a copy is a copy.
@@ -222,16 +273,17 @@ end
 -- `none` writes nothing; the argument is read rather than ignored, because a
 -- chunk that says `none` must not appear in the log.
 local function texio_emit(newline, ...)
+  local count = select('#', ...)
   local first = select(1, ...)
   local target = nil
   local from = 1
-  if first == "log" or first == "term" or first == "none" then
+  if count > 1 and (first == "log" or first == "term" or first == "none" or first == "term and log") then
     target = first
     from = 2
   end
   if target == "none" then return end
   local parts = {}
-  for i = from, select('#', ...) do
+  for i = from, count do
     parts[#parts + 1] = tostring((select(i, ...)))
   end
   if newline then parts[#parts + 1] = "\n" end

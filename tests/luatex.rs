@@ -213,6 +213,62 @@ fn callback_register_find_list_and_host_notification() {
 }
 
 #[test]
+fn token_create_catcodes_active_and_text_emission() {
+    assert_eq!(
+        text(r#"local t = token.create(string.byte('{')) tex.sprint(t.command, ",", t.index, ",", t.cmdname)"#),
+        "1,123,left_brace"
+    );
+    assert_eq!(
+        text(r#"local t = token.create(string.byte('}')) tex.sprint(t.command, ",", t.cmdname)"#),
+        "2,right_brace"
+    );
+    assert_eq!(
+        text(r#"local t = token.create(string.byte('$')) tex.sprint(t.command, ",", t.cmdname)"#),
+        "3,math_shift"
+    );
+    assert_eq!(
+        text(r#"local t = token.create(string.byte('%')) tex.sprint(t.command, ",", t.cmdname)"#),
+        "12,other_char"
+    );
+    assert_eq!(
+        text(r#"local t = token.create(string.byte('~')) tex.sprint(t.command, ",", t.cmdname, ",", t.active, ",", t.csname)"#),
+        "133,undefined_cs,true,~"
+    );
+    assert_eq!(
+        text(r#"tex.sprint(-2, token.create(string.byte('{')), token.create(string.byte('~')), token.create(string.byte('}')))"#),
+        "{~}"
+    );
+    assert_eq!(
+        text(r#"local t = token.create(1, token.command_id("char_given")) tex.sprint(t.command, ",", t.index)"#),
+        "82,1"
+    );
+}
+
+#[test]
+fn tex_dynamic_fields_are_host_backed() {
+    assert_eq!(
+        text(r#"tex.sprint(tostring(tex.outputmode), ",", tostring(tex.inputlineno))"#),
+        "nil,nil"
+    );
+    let host = TestHost::new();
+    host.0
+        .borrow_mut()
+        .named
+        .insert("outputmode".to_string(), TexValue::Int(0));
+    let lua = Lua::with_host(Box::new(host));
+    let output = lua
+        .run(r#"tex.sprint(tex.outputmode, ",", tostring(tex.missing))"#)
+        .expect("dynamic tex fields run");
+    let mut text = String::new();
+    for chunk in output.chunks {
+        if chunk.destination == ChunkDestination::Input {
+            text.push_str(&String::from_utf8_lossy(&chunk.text));
+        }
+    }
+    assert_eq!(text, "0,nil");
+}
+
+#[test]
 fn tex_register_round_trip_with_host() {
     let host = TestHost::new();
     let lua = Lua::with_host(Box::new(host.clone()));
@@ -328,6 +384,7 @@ struct HostState {
     extra: Vec<String>,
     scan_int: i64,
     next_token: Option<TokenData>,
+    named: BTreeMap<String, TexValue>,
 }
 
 #[derive(Clone, Default)]
@@ -425,5 +482,14 @@ impl Host for TestHost {
 
     fn token_expand(&mut self) -> Result<(), String> {
         Ok(())
+    }
+
+    fn tex_get_named(&mut self, name: &str) -> Result<TexValue, String> {
+        self.0
+            .borrow()
+            .named
+            .get(name)
+            .cloned()
+            .ok_or_else(|| format!("prelum-lua: unknown eqtb name '{name}'"))
     }
 }

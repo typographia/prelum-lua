@@ -132,6 +132,38 @@ fn command_name(command: i32) -> Option<&'static str> {
         .and_then(|index| COMMAND_NAMES.get(index).copied())
 }
 
+fn token_text(data: &TokenData) -> Option<String> {
+    if data.active {
+        return data.csname.clone();
+    }
+    if let Some(name) = command_name(data.command) {
+        match name {
+            "left_brace" => return Some("{".to_string()),
+            "right_brace" => return Some("}".to_string()),
+            "math_shift" => return Some("$".to_string()),
+            "tab_mark" => return Some("&".to_string()),
+            "mac_param" => return Some("#".to_string()),
+            "sup_mark" => return Some("^".to_string()),
+            "sub_mark" => return Some("_".to_string()),
+            "spacer" => return Some(" ".to_string()),
+            "letter" | "other_char" | "char_given" | "math_given" | "xmath_given" => {
+                return u32::try_from(data.index)
+                    .ok()
+                    .and_then(char::from_u32)
+                    .map(|character| character.to_string());
+            }
+            _ => {}
+        }
+    }
+    if let Some(name) = &data.csname {
+        return Some(format!("\\{name}"));
+    }
+    u32::try_from(data.index)
+        .ok()
+        .and_then(char::from_u32)
+        .map(|character| character.to_string())
+}
+
 fn token_val(data: &TokenData) -> i64 {
     if let Some(name) = &data.csname {
         let mut hash: i64 = 0x811c9dc5;
@@ -386,10 +418,23 @@ fn scanner_callback<'gc>(
 }
 
 fn default_catcode(chr: i64) -> i32 {
-    match chr {
-        32 => 10, // spacer
-        65..=90 | 97..=122 => 11, // letter
-        _ => 12, // other_char
+    match u8::try_from(chr).ok() {
+        Some(b'\\') => 0,
+        Some(b'{') => 1,
+        Some(b'}') => 2,
+        Some(b'$') => 3,
+        Some(b'&') => 4,
+        Some(b'\r') => 5,
+        Some(b'#') => 6,
+        Some(b'^') => 7,
+        Some(b'_') => 8,
+        Some(0) => 9,
+        Some(b' ') => 10,
+        Some(b'~') => 13,
+        Some(b'%') => 14,
+        Some(127) => 15,
+        _ if (65..=90).contains(&chr) || (97..=122).contains(&chr) => 11,
+        _ => 12,
     }
 }
 
@@ -517,13 +562,30 @@ pub(crate) fn install<'gc>(ctx: Context<'gc>, state: &Rc<TokenState>) {
                 match first {
                     Value::Integer(_) | Value::Number(_) => {
                         let chr = to_lua_integer(first);
-                        let cmd = if let Some(value) = args.get(1).copied() {
-                            let cmd = to_lua_integer(value);
-                            if matches!(cmd, 0 | 9 | 13 | 14 | 15) { 12 } else { cmd }
+                        let cmd = args
+                            .get(1)
+                            .copied()
+                            .map_or_else(|| i64::from(default_catcode(chr)), to_lua_integer);
+                        let cmd = if matches!(cmd, 0 | 9 | 14 | 15) { 12 } else { cmd };
+                        if cmd == 13 {
+                            let name = u32::try_from(chr)
+                                .ok()
+                                .and_then(char::from_u32)
+                                .map_or_else(String::new, |character| character.to_string());
+                            stack.push_back(state.value(
+                                ctx,
+                                TokenData {
+                                    command: 133,
+                                    index: -1,
+                                    mode: 0,
+                                    csname: Some(name),
+                                    active: true,
+                                    protected: false,
+                                },
+                            ));
                         } else {
-                            i64::from(default_catcode(chr))
-                        };
-                        stack.push_back(make_simple_token(&state, ctx, chr, cmd));
+                            stack.push_back(make_simple_token(&state, ctx, chr, cmd));
+                        }
                     }
                     Value::String(text) => {
                         let name = String::from_utf8_lossy(text.as_bytes()).into_owned();
@@ -590,6 +652,23 @@ pub(crate) fn install<'gc>(ctx: Context<'gc>, state: &Rc<TokenState>) {
         Callback::from_fn(&ctx, |_ctx, _, mut stack| {
             let _ = args_of(&mut stack);
             stack.push_back(Value::Integer(BIGGEST_CHAR_VALUE));
+            Ok(CallbackReturn::Return)
+        }),
+    );
+    token_table.set_field(
+        ctx,
+        "_prelum_text",
+        Callback::from_fn(&ctx, |ctx, _, mut stack| {
+            let args = args_of(&mut stack);
+            let text = args
+                .first()
+                .copied()
+                .and_then(token_value_from_value)
+                .and_then(|token| token_text(&token.data));
+            stack.push_back(match text {
+                Some(text) => ctx.intern(text.as_bytes()).into_value(ctx),
+                None => Value::Nil,
+            });
             Ok(CallbackReturn::Return)
         }),
     );
