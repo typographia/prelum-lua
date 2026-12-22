@@ -19,6 +19,7 @@ use piccolo::{
 use crate::host::{
     no_host, Host, NodeFieldValue, NodePackSpec, NodeSnapshot,
 };
+use crate::NodeOp;
 use crate::luatex_data::{
     NODE_FIELDS, NODE_TYPES, SUBTYPE_GROUPS, VALUE_GROUPS, WHATSIT_FIELDS, WHATSIT_TYPES,
 };
@@ -50,6 +51,11 @@ impl Clone for NodeData {
     }
 }
 
+/// A hard bound on the interpreter-owned scratch arena.  Real runs build a
+/// few thousand nodes at most; the bound keeps a runaway chunk from growing
+/// process memory without end and fails deterministically when exhausted.
+const NODE_ARENA_MAX: usize = 1_000_000;
+
 #[derive(Default)]
 struct NodeArena {
     next_id: u32,
@@ -57,16 +63,22 @@ struct NodeArena {
 }
 
 impl NodeArena {
-    fn alloc_id(&mut self) -> u32 {
-        self.next_id = self.next_id.saturating_add(1);
-        if self.next_id == 0 {
-            self.next_id = 1;
+    fn alloc_id(&mut self) -> Option<u32> {
+        let next = self.next_id.checked_add(1)?;
+        if next == 0 {
+            return None;
         }
-        self.next_id
+        self.next_id = next;
+        Some(next)
     }
 
-    fn create(&mut self, node_type: i32, subtype: i32) -> u32 {
-        let id = self.alloc_id();
+    fn create(&mut self, node_type: i32, subtype: i32) -> Result<u32, String> {
+        if self.nodes.len() >= NODE_ARENA_MAX {
+            return Err("node arena limit reached".to_string());
+        }
+        let id = self
+            .alloc_id()
+            .ok_or_else(|| "node arena exhausted".to_string())?;
         self.nodes.insert(
             id,
             NodeData {
@@ -79,7 +91,7 @@ impl NodeArena {
                 attributes: BTreeMap::new(),
             },
         );
-        id
+        Ok(id)
     }
 
     fn get(&self, id: u32) -> Option<&NodeData> {
@@ -180,8 +192,11 @@ impl NodeArena {
         if let Some(new_id) = memo.get(&id) {
             return Some(*new_id);
         }
+        if self.nodes.len() >= NODE_ARENA_MAX {
+            return None;
+        }
         let source = self.nodes.get(&id)?.clone();
-        let new_id = self.alloc_id();
+        let new_id = self.alloc_id()?;
         memo.insert(id, new_id);
         self.nodes.insert(
             new_id,
@@ -283,6 +298,7 @@ pub(crate) struct NodeState {
     arena: RefCell<NodeArena>,
     meta: RefCell<Option<piccolo::StashedTable>>,
     host: Rc<RefCell<Box<dyn Host>>>,
+    ops: RefCell<Vec<NodeOp>>,
 }
 
 impl NodeState {
@@ -291,7 +307,16 @@ impl NodeState {
             arena: RefCell::new(NodeArena::default()),
             meta: RefCell::new(None),
             host,
+            ops: RefCell::new(Vec::new()),
         })
+    }
+
+    pub(crate) fn clear_ops(&self) {
+        self.ops.borrow_mut().clear();
+    }
+
+    pub(crate) fn take_ops(&self) -> Vec<NodeOp> {
+        core::mem::take(&mut *self.ops.borrow_mut())
     }
 }
 
@@ -577,11 +602,12 @@ fn node_prev(arena: &NodeArena, id: u32) -> u32 {
     arena.get(id).map_or(0, |node| node.prev)
 }
 
-fn write_field(
+fn write_field_mode(
     arena: &mut NodeArena,
     id: u32,
     field: &str,
     value: Value<'_>,
+    direct: bool,
 ) -> Result<(), String> {
     let (node_type, subtype) = {
         let Some(node) = arena.get(id) else {
@@ -592,13 +618,15 @@ fn write_field(
     if field == "next" || field == "prev" {
         let target = match value {
             Value::Nil => 0,
-            Value::Integer(number) if number >= 0 && number <= u32::MAX as i64 => {
+            Value::Integer(0) => 0,
+            Value::Integer(number) if number > 0 && number <= u32::MAX as i64 => {
                 let target = number as u32;
-                if target != 0 && !arena.contains(target) {
+                if !arena.contains(target) {
                     return Err("invalid node reference".to_string());
                 }
                 target
             }
+            Value::Integer(_) => return Err("invalid node reference".to_string()),
             _ => match node_ref_of(value) {
                 Some(target) if arena.contains(target) => target,
                 Some(_) => return Err("invalid node reference".to_string()),
@@ -669,19 +697,48 @@ fn write_field(
         }
         return Err("setting node attr directly is not supported".to_string());
     }
+    if is_list_field(field) {
+        let target = match value {
+            Value::Nil => 0,
+            Value::Integer(number) => {
+                if !direct {
+                    return Err("node expected".to_string());
+                }
+                if number == 0 {
+                    0
+                } else if number > 0 && number <= u32::MAX as i64 {
+                    let target = number as u32;
+                    if !arena.contains(target) {
+                        return Err("invalid node reference".to_string());
+                    }
+                    target
+                } else {
+                    return Err("invalid node reference".to_string());
+                }
+            }
+            _ => match node_ref_of(value) {
+                Some(0) => 0,
+                Some(target) if arena.contains(target) => target,
+                Some(_) => return Err("invalid node reference".to_string()),
+                None => return Err("node expected".to_string()),
+            },
+        };
+        if let Some(node) = arena.get_mut(id) {
+            if target == 0 {
+                node.fields.remove(field);
+            } else {
+                node.fields
+                    .insert(field.to_string(), NodeFieldValue::NodeList(target));
+            }
+        }
+        return Ok(());
+    }
     let converted = match value {
         Value::Nil => None,
         Value::Integer(number) => Some(NodeFieldValue::Int(number)),
         Value::Number(number) => Some(NodeFieldValue::Int((number + 0.5).floor() as i64)),
         Value::Boolean(flag) => Some(NodeFieldValue::Int(i64::from(flag))),
-        Value::UserData(_) => {
-            let target = node_ref_of(value).ok_or_else(|| "node expected".to_string())?;
-            if !arena.contains(target) {
-                return Err("invalid node reference".to_string());
-            }
-            let _ = direct_like_list_field(field);
-            Some(NodeFieldValue::NodeList(target))
-        }
+        Value::UserData(_) => return Err("number expected".to_string()),
         Value::String(text) => {
             let text = String::from_utf8_lossy(text.as_bytes()).into_owned();
             if is_string_field(field) || is_dynamic_field(field) {
@@ -690,8 +747,6 @@ fn write_field(
                 let dimension =
                     parse_dimension(&text).ok_or_else(|| format!("bad dimension '{text}'"))?;
                 Some(NodeFieldValue::Int(dimension))
-            } else if is_list_field(field) {
-                return Err("node expected".to_string());
             } else {
                 return Err("number expected".to_string());
             }
@@ -714,8 +769,13 @@ fn write_field(
     Ok(())
 }
 
-fn direct_like_list_field(_field: &str) -> bool {
-    true
+fn write_field(
+    arena: &mut NodeArena,
+    id: u32,
+    field: &str,
+    value: Value<'_>,
+) -> Result<(), String> {
+    write_field_mode(arena, id, field, value, false)
 }
 
 fn node_type_arg(name_or_id: Value<'_>) -> Option<i32> {
@@ -729,23 +789,52 @@ fn node_type_arg(name_or_id: Value<'_>) -> Option<i32> {
     }
 }
 
-fn value_to_node_field<'gc>(
-    ctx: Context<'gc>,
-    state: &NodeState,
-    value: Value<'gc>,
-    direct: bool,
-) -> Value<'gc> {
-    match value {
-        Value::Integer(id) if id >= 0 && id <= u32::MAX as i64 => {
-            let id = id as u32;
-            if direct {
-                Value::Integer(i64::from(id))
-            } else {
-                node_value(ctx, state, id)
+fn new_node_args(args: &[Value<'_>]) -> Result<(i32, i32), String> {
+    let node_type = args
+        .first()
+        .copied()
+        .and_then(node_type_arg)
+        .ok_or_else(|| "invalid node id for creating new node".to_string())?;
+    let subtype = if node_type == 8 {
+        let value = args
+            .get(1)
+            .copied()
+            .filter(|value| !matches!(value, Value::Nil))
+            .ok_or_else(|| {
+                "creating a whatsit requires the subtype number as a second argument".to_string()
+            })?;
+        let subtype = if let Some(number) = value_to_i64(value) {
+            i32::try_from(number).ok()
+        } else {
+            value_to_string(value).and_then(|name| whatsit_id(&name))
+        };
+        subtype
+            .filter(|id| whatsit_name(*id).is_some())
+            .ok_or_else(|| {
+                "creating a whatsit requires the subtype number as a second argument".to_string()
+            })?
+    } else {
+        match args.get(1).copied() {
+            None | Some(Value::Nil) => 0,
+            Some(value) => {
+                if let Some(number) = value_to_i64(value) {
+                    i32::try_from(number).map_err(|_| "subtype out of range".to_string())?
+                } else if let Some(name) = value_to_string(value) {
+                    subtype_group_for_type(node_type)
+                        .and_then(|entries| {
+                            entries
+                                .iter()
+                                .find(|(_, candidate)| *candidate == name)
+                                .map(|(id, _)| *id)
+                        })
+                        .unwrap_or(0)
+                } else {
+                    0
+                }
             }
         }
-        _ => value,
-    }
+    };
+    Ok((node_type, subtype))
 }
 
 fn install_field_table<'gc>(
@@ -756,6 +845,274 @@ fn install_field_table<'gc>(
     for (index, name) in fields {
         let _ = table.set(ctx, *index, *name);
     }
+}
+
+fn install_getter<'gc>(
+    ctx: Context<'gc>,
+    table: Table<'gc>,
+    name: &'static str,
+    state: &Rc<NodeState>,
+    field: &'static str,
+    direct: bool,
+) {
+    table.set_field(
+        ctx,
+        name,
+        Callback::from_fn(&ctx, {
+            let state = Rc::clone(state);
+            move |ctx, _, mut stack| {
+                let args = args_of(&mut stack);
+                let id = args
+                    .first()
+                    .copied()
+                    .and_then(|value| node_id_arg(&state.arena.borrow(), value));
+                let value = id
+                    .map(|id| read_field(ctx, &state, id, field, direct))
+                    .unwrap_or(Value::Nil);
+                stack.push_back(value);
+                Ok(CallbackReturn::Return)
+            }
+        }),
+    );
+}
+
+fn install_setter<'gc>(
+    ctx: Context<'gc>,
+    table: Table<'gc>,
+    name: &'static str,
+    state: &Rc<NodeState>,
+    field: &'static str,
+    direct: bool,
+) {
+    table.set_field(
+        ctx,
+        name,
+        Callback::from_fn(&ctx, {
+            let state = Rc::clone(state);
+            move |ctx, _, mut stack| {
+                let args = args_of(&mut stack);
+                let id = args
+                    .first()
+                    .copied()
+                    .and_then(|value| node_id_arg(&state.arena.borrow(), value));
+                if let Some(id) = id {
+                    let value = args.get(1).copied().unwrap_or(Value::Nil);
+                    write_field_mode(&mut state.arena.borrow_mut(), id, field, value, direct)
+                        .map_err(|message| lua_error(ctx, message))?;
+                }
+                Ok(CallbackReturn::Return)
+            }
+        }),
+    );
+}
+
+fn install_convenience_accessors<'gc>(
+    ctx: Context<'gc>,
+    table: Table<'gc>,
+    state: &Rc<NodeState>,
+    direct: bool,
+) {
+    for (name, field) in [
+        ("getid", "id"),
+        ("getsubtype", "subtype"),
+        ("getchar", "char"),
+        ("getfont", "font"),
+        ("getlist", "head"),
+        ("getleader", "leader"),
+        ("getdisc", "pre"),
+        ("getdata", "data"),
+        ("getwidth", "width"),
+        ("getheight", "height"),
+        ("getdepth", "depth"),
+        ("getshift", "shift"),
+        ("getkern", "kern"),
+        ("getpenalty", "penalty"),
+        ("getdir", "dir"),
+        ("getdirection", "dir"),
+        ("getlang", "lang"),
+        ("getexpansion", "expansion_factor"),
+        ("getfam", "fam"),
+    ] {
+        install_getter(ctx, table, name, state, field, direct);
+    }
+    for (name, field) in [
+        ("setchar", "char"),
+        ("setfont", "font"),
+        ("setlist", "head"),
+        ("setleader", "leader"),
+        ("setdisc", "pre"),
+        ("setdata", "data"),
+        ("setwidth", "width"),
+        ("setheight", "height"),
+        ("setdepth", "depth"),
+        ("setshift", "shift"),
+        ("setkern", "kern"),
+        ("setpenalty", "penalty"),
+        ("setdir", "dir"),
+        ("setdirection", "dir"),
+        ("setlang", "lang"),
+        ("setexpansion", "expansion_factor"),
+        ("setfam", "fam"),
+    ] {
+        install_setter(ctx, table, name, state, field, direct);
+    }
+}
+
+fn install_whd<'gc>(
+    ctx: Context<'gc>,
+    table: Table<'gc>,
+    state: &Rc<NodeState>,
+    direct: bool,
+) {
+    table.set_field(
+        ctx,
+        "getwhd",
+        Callback::from_fn(&ctx, {
+            let state = Rc::clone(state);
+            move |ctx, _, mut stack| {
+                let args = args_of(&mut stack);
+                let id = args
+                    .first()
+                    .copied()
+                    .and_then(|value| node_id_arg(&state.arena.borrow(), value));
+                if let Some(id) = id {
+                    let arena = state.arena.borrow();
+                    if let Some(node) = arena.get(id) {
+                        let width = node.fields.get("width").and_then(|value| match value {
+                            NodeFieldValue::Int(value) => Some(*value),
+                            _ => None,
+                        });
+                        let height = node.fields.get("height").and_then(|value| match value {
+                            NodeFieldValue::Int(value) => Some(*value),
+                            _ => None,
+                        });
+                        let depth = node.fields.get("depth").and_then(|value| match value {
+                            NodeFieldValue::Int(value) => Some(*value),
+                            _ => None,
+                        });
+                        if matches!(node.node_type, 0 | 1 | 2 | 15 | 29 | 12) {
+                            stack.push_back(Value::Integer(width.unwrap_or(0)));
+                            stack.push_back(Value::Integer(height.unwrap_or(0)));
+                            stack.push_back(Value::Integer(depth.unwrap_or(0)));
+                        }
+                    }
+                }
+                Ok(CallbackReturn::Return)
+            }
+        }),
+    );
+    table.set_field(
+        ctx,
+        "setwhd",
+        Callback::from_fn(&ctx, {
+            let state = Rc::clone(state);
+            move |ctx, _, mut stack| {
+                let args = args_of(&mut stack);
+                let id = args
+                    .first()
+                    .copied()
+                    .and_then(|value| node_id_arg(&state.arena.borrow(), value));
+                if let Some(id) = id {
+                    for (index, field) in ["width", "height", "depth"].iter().enumerate() {
+                        if let Some(value) = args.get(index + 1).copied() {
+                            if !matches!(value, Value::Nil) {
+                                write_field_mode(
+                                    &mut state.arena.borrow_mut(),
+                                    id,
+                                    field,
+                                    value,
+                                    direct,
+                                )
+                                .map_err(|message| lua_error(ctx, message))?;
+                            }
+                        }
+                    }
+                }
+                Ok(CallbackReturn::Return)
+            }
+        }),
+    );
+}
+
+fn install_glue_apis<'gc>(
+    ctx: Context<'gc>,
+    table: Table<'gc>,
+    state: &Rc<NodeState>,
+    direct: bool,
+) {
+    table.set_field(
+        ctx,
+        "getglue",
+        Callback::from_fn(&ctx, {
+            let state = Rc::clone(state);
+            move |ctx, _, mut stack| {
+                let args = args_of(&mut stack);
+                let id = args
+                    .first()
+                    .copied()
+                    .and_then(|value| node_id_arg(&state.arena.borrow(), value));
+                let values = id.and_then(|id| {
+                    let arena = state.arena.borrow();
+                    let node = arena.get(id)?;
+                    Some(
+                        ["width", "stretch", "shrink", "stretch_order", "shrink_order"]
+                            .iter()
+                            .map(|field| match node.fields.get(*field) {
+                                Some(NodeFieldValue::Int(value)) => *value,
+                                _ => 0,
+                            })
+                            .collect::<Vec<_>>(),
+                    )
+                });
+                if let Some(values) = values {
+                    for value in values {
+                        stack.push_back(Value::Integer(value));
+                    }
+                }
+                Ok(CallbackReturn::Return)
+            }
+        }),
+    );
+    table.set_field(
+        ctx,
+        "setglue",
+        Callback::from_fn(&ctx, {
+            let state = Rc::clone(state);
+            move |ctx, _, mut stack| {
+                let args = args_of(&mut stack);
+                let id = args
+                    .first()
+                    .copied()
+                    .and_then(|value| node_id_arg(&state.arena.borrow(), value));
+                if let Some(id) = id {
+                    for (index, field) in [
+                        "width",
+                        "stretch",
+                        "shrink",
+                        "stretch_order",
+                        "shrink_order",
+                    ]
+                    .iter()
+                    .enumerate()
+                    {
+                        if let Some(value) = args.get(index + 1).copied() {
+                            if !matches!(value, Value::Nil) {
+                                write_field_mode(
+                                    &mut state.arena.borrow_mut(),
+                                    id,
+                                    field,
+                                    value,
+                                    direct,
+                                )
+                                .map_err(|message| lua_error(ctx, message))?;
+                            }
+                        }
+                    }
+                }
+                Ok(CallbackReturn::Return)
+            }
+        }),
+    );
 }
 
 pub(crate) fn install_node_library<'gc>(
@@ -1079,14 +1436,16 @@ pub(crate) fn install_node_library<'gc>(
     node_table.set_field(
         ctx,
         "is_node",
-        Callback::from_fn(&ctx, |ctx, _, mut stack| {
-            let args = args_of(&mut stack);
-            let yes = args
-                .first()
-                .copied()
-                .is_some_and(|value| node_ref_of(value).is_some());
-            stack.replace(ctx, yes);
-            Ok(CallbackReturn::Return)
+        Callback::from_fn(&ctx, {
+            let state = Rc::clone(state);
+            move |ctx, _, mut stack| {
+                let args = args_of(&mut stack);
+                let yes = args.first().copied().is_some_and(|value| {
+                    node_ref_of(value).is_some_and(|id| state.arena.borrow().contains(id))
+                });
+                stack.replace(ctx, yes);
+                Ok(CallbackReturn::Return)
+            }
         }),
     );
 
@@ -1095,54 +1454,13 @@ pub(crate) fn install_node_library<'gc>(
         let state = Rc::clone(state);
         move |ctx, _, mut stack| {
             let args = args_of(&mut stack);
-            let node_type = args.first().copied().and_then(node_type_arg);
-            let Some(node_type) = node_type else {
-                return Err(lua_error(ctx, "invalid node id for creating new node"));
-            };
-            let subtype = match node_type {
-                8 => {
-                    let Some(value) = args.get(1).copied() else {
-                        return Err(lua_error(
-                            ctx,
-                            "creating a whatsit requires the subtype number as a second argument",
-                        ));
-                    };
-                    let subtype = if let Some(number) = value_to_i64(value) {
-                        i32::try_from(number).ok()
-                    } else {
-                        value_to_string(value).and_then(|name| whatsit_id(&name))
-                    };
-                    match subtype.filter(|id| whatsit_name(*id).is_some()) {
-                        Some(id) => id,
-                        None => {
-                            return Err(lua_error(
-                                ctx,
-                                "creating a whatsit requires the subtype number as a second argument",
-                            ))
-                        }
-                    }
-                }
-                _ => match args.get(1).copied() {
-                    Some(Value::Nil) | None => 0,
-                    Some(value) => {
-                        if let Some(number) = value_to_i64(value) {
-                            i32::try_from(number).unwrap_or(0)
-                        } else if let Some(name) = value_to_string(value) {
-                            subtype_group_for_type(node_type)
-                                .and_then(|entries| {
-                                    entries
-                                        .iter()
-                                        .find(|(_, candidate)| *candidate == name)
-                                        .map(|(id, _)| *id)
-                                })
-                                .unwrap_or(0)
-                        } else {
-                            0
-                        }
-                    }
-                },
-            };
-            let id = state.arena.borrow_mut().create(node_type, subtype);
+            let (node_type, subtype) =
+                new_node_args(&args).map_err(|message| lua_error(ctx, message))?;
+            let id = state
+                .arena
+                .borrow_mut()
+                .create(node_type, subtype)
+                .map_err(|message| lua_error(ctx, message))?;
             stack.push_back(node_value(ctx, &state, id));
             Ok(CallbackReturn::Return)
         }
@@ -1360,16 +1678,6 @@ pub(crate) fn install_node_library<'gc>(
     );
 
     // Field accessors.
-    for (name, direct) in [
-        ("getfield", false),
-        ("setfield", false),
-        ("has_field", false),
-        ("getfield", true),
-        ("setfield", true),
-        ("has_field", true),
-    ] {
-        let _ = (name, direct);
-    }
     let getfield = |direct: bool| {
         Callback::from_fn(&ctx, {
             let state = Rc::clone(state);
@@ -1398,16 +1706,20 @@ pub(crate) fn install_node_library<'gc>(
                     .first()
                     .copied()
                     .and_then(|value| node_id_arg(&state.arena.borrow(), value));
-                let field = args.get(1).and_then(|value| value_to_string(*value));
                 let value = args.get(2).copied().unwrap_or(Value::Nil);
-                let value = if direct && matches!(value, Value::Integer(_)) {
-                    value
-                } else {
-                    value_to_node_field(ctx, &state, value, direct)
-                };
-                if let (Some(id), Some(field)) = (id, field) {
-                    write_field(&mut state.arena.borrow_mut(), id, &field, value)
-                        .map_err(|message| lua_error(ctx, message))?;
+                if let Some(id) = id {
+                    let field = args
+                        .get(1)
+                        .and_then(|value| value_to_string(*value))
+                        .ok_or_else(|| lua_error(ctx, "field name expected"))?;
+                    write_field_mode(
+                        &mut state.arena.borrow_mut(),
+                        id,
+                        &field,
+                        value,
+                        direct,
+                    )
+                    .map_err(|message| lua_error(ctx, message))?;
                 }
                 Ok(CallbackReturn::Return)
             }
@@ -1436,175 +1748,9 @@ pub(crate) fn install_node_library<'gc>(
     node_table.set_field(ctx, "setfield", setfield(false));
     node_table.set_field(ctx, "has_field", has_field);
 
-    // Convenience field accessors.
-    fn add_getter<'gc>(
-        ctx: Context<'gc>,
-        table: Table<'gc>,
-        name: &'static str,
-        state: &Rc<NodeState>,
-        field: &'static str,
-        direct: bool,
-    ) {
-        table.set_field(
-            ctx,
-            name,
-            Callback::from_fn(&ctx, {
-                let state = Rc::clone(state);
-                move |ctx, _, mut stack| {
-                    let args = args_of(&mut stack);
-                    let id = args
-                        .first()
-                        .copied()
-                        .and_then(|value| node_id_arg(&state.arena.borrow(), value));
-                    let value = id
-                        .map(|id| read_field(ctx, &state, id, field, direct))
-                        .unwrap_or(Value::Nil);
-                    stack.push_back(value);
-                    Ok(CallbackReturn::Return)
-                }
-            }),
-        );
-    }
-    fn add_setter<'gc>(
-        ctx: Context<'gc>,
-        table: Table<'gc>,
-        name: &'static str,
-        state: &Rc<NodeState>,
-        field: &'static str,
-        direct: bool,
-    ) {
-        table.set_field(
-            ctx,
-            name,
-            Callback::from_fn(&ctx, {
-                let state = Rc::clone(state);
-                move |ctx, _, mut stack| {
-                    let args = args_of(&mut stack);
-                    let id = args
-                        .first()
-                        .copied()
-                        .and_then(|value| node_id_arg(&state.arena.borrow(), value));
-                    if let Some(id) = id {
-                        let value = args.get(1).copied().unwrap_or(Value::Nil);
-                        write_field(&mut state.arena.borrow_mut(), id, field, value)
-                            .map_err(|message| lua_error(ctx, message))?;
-                    }
-                    Ok(CallbackReturn::Return)
-                }
-            }),
-        );
-    }
-    let _ = &state;
-    add_getter(ctx, node_table, "getid", state, "id", false);
-    add_getter(ctx, node_table, "getsubtype", state, "subtype", false);
-    for (name, field, direct) in [
-        ("getchar", "char", false),
-        ("getfont", "font", false),
-        ("getlist", "head", false),
-        ("getleader", "leader", false),
-        ("getdisc", "pre", false),
-        ("getdata", "data", false),
-        ("getwidth", "width", false),
-        ("getheight", "height", false),
-        ("getdepth", "depth", false),
-        ("getshift", "shift", false),
-        ("getkern", "kern", false),
-        ("getpenalty", "penalty", false),
-        ("getdir", "dir", false),
-        ("getdirection", "dir", false),
-        ("getlang", "lang", false),
-        ("getexpansion", "expansion_factor", false),
-        ("getfam", "fam", false),
-    ] {
-        add_getter(ctx, node_table, name, state, field, direct);
-    }
-    for (name, field, direct) in [
-        ("setchar", "char", false),
-        ("setfont", "font", false),
-        ("setlist", "head", false),
-        ("setleader", "leader", false),
-        ("setdata", "data", false),
-        ("setwidth", "width", false),
-        ("setheight", "height", false),
-        ("setdepth", "depth", false),
-        ("setshift", "shift", false),
-        ("setkern", "kern", false),
-        ("setpenalty", "penalty", false),
-        ("setdir", "dir", false),
-        ("setdirection", "dir", false),
-        ("setlang", "lang", false),
-        ("setexpansion", "expansion_factor", false),
-        ("setfam", "fam", false),
-    ] {
-        add_setter(ctx, node_table, name, state, field, direct);
-    }
-    node_table.set_field(
-        ctx,
-        "getwhd",
-        Callback::from_fn(&ctx, {
-            let state = Rc::clone(state);
-            move |ctx, _, mut stack| {
-                let args = args_of(&mut stack);
-                let id = args
-                    .first()
-                    .copied()
-                    .and_then(|value| node_id_arg(&state.arena.borrow(), value));
-                if let Some(id) = id {
-                    let arena = state.arena.borrow();
-                    if let Some(node) = arena.get(id) {
-                        let width = node.fields.get("width").and_then(|value| match value {
-                            NodeFieldValue::Int(value) => Some(*value),
-                            _ => None,
-                        });
-                        let height = node.fields.get("height").and_then(|value| match value {
-                            NodeFieldValue::Int(value) => Some(*value),
-                            _ => None,
-                        });
-                        let depth = node.fields.get("depth").and_then(|value| match value {
-                            NodeFieldValue::Int(value) => Some(*value),
-                            _ => None,
-                        });
-                        if matches!(node.node_type, 0 | 1 | 2 | 15 | 29 | 12) {
-                            stack.push_back(Value::Integer(width.unwrap_or(0)));
-                            stack.push_back(Value::Integer(height.unwrap_or(0)));
-                            stack.push_back(Value::Integer(depth.unwrap_or(0)));
-                        }
-                    }
-                }
-                Ok(CallbackReturn::Return)
-            }
-        }),
-    );
-    node_table.set_field(
-        ctx,
-        "setwhd",
-        Callback::from_fn(&ctx, {
-            let state = Rc::clone(state);
-            move |ctx, _, mut stack| {
-                let args = args_of(&mut stack);
-                let id = args
-                    .first()
-                    .copied()
-                    .and_then(|value| node_id_arg(&state.arena.borrow(), value));
-                if let Some(id) = id {
-                    for (index, field) in ["width", "height", "depth"].iter().enumerate() {
-                        if let Some(value) = args.get(index + 1).copied() {
-                            if !matches!(value, Value::Nil) {
-                                write_field(
-                                    &mut state.arena.borrow_mut(),
-                                    id,
-                                    field,
-                                    value,
-                                )
-                                .map_err(|message| lua_error(ctx, message))?;
-                            }
-                        }
-                    }
-                }
-                Ok(CallbackReturn::Return)
-            }
-        }),
-    );
+    install_convenience_accessors(ctx, node_table, state, false);
+    install_whd(ctx, node_table, state, false);
+    install_glue_apis(ctx, node_table, state, false);
 
     // Length/count/list helpers.
     node_table.set_field(
@@ -1669,6 +1815,26 @@ pub(crate) fn install_node_library<'gc>(
                     .unwrap_or(0);
                 let tail = state.arena.borrow().tail(head).unwrap_or(0);
                 stack.push_back(node_value(ctx, &state, tail));
+                Ok(CallbackReturn::Return)
+            }
+        }),
+    );
+    node_table.set_field(
+        ctx,
+        "slide",
+        Callback::from_fn(&ctx, {
+            let state = Rc::clone(state);
+            move |ctx, _, mut stack| {
+                let args = args_of(&mut stack);
+                let head = args
+                    .first()
+                    .copied()
+                    .and_then(|value| node_id_arg(&state.arena.borrow(), value));
+                let tail = head.and_then(|head| state.arena.borrow().tail(head));
+                stack.push_back(match tail {
+                    Some(id) => node_value(ctx, &state, id),
+                    None => Value::Nil,
+                });
                 Ok(CallbackReturn::Return)
             }
         }),
@@ -1769,143 +1935,7 @@ pub(crate) fn install_node_library<'gc>(
     );
 
     // Traversal iterators.
-    let make_traverse = |kind: TraverseKind| {
-        Callback::from_fn(&ctx, {
-            let state = Rc::clone(state);
-            move |ctx, _, mut stack| {
-                let args = args_of(&mut stack);
-                let head = args
-                    .first()
-                    .copied()
-                    .and_then(|value| node_id_arg(&state.arena.borrow(), value));
-                let iterator_state = Rc::clone(&state);
-                let iterator = Callback::from_fn(&ctx, move |ctx, _, mut stack| {
-                    let iter_args = args_of(&mut stack);
-                    let state_value = iter_args.first().copied().unwrap_or(Value::Nil);
-                    let control = iter_args.get(1).copied().unwrap_or(Value::Nil);
-                    let start = node_id_arg(&iterator_state.arena.borrow(), state_value);
-                    let current = if matches!(control, Value::Nil) {
-                        start.unwrap_or(0)
-                    } else {
-                        node_id_arg(&iterator_state.arena.borrow(), control)
-                            .map_or(0, |id| node_next(&iterator_state.arena.borrow(), id))
-                    };
-                    let found = find_next(&iterator_state.arena.borrow(), current, kind);
-                    match found {
-                        Some(id) => {
-                            let node = node_value(ctx, &iterator_state, id);
-                            stack.push_back(node);
-                            let arena = iterator_state.arena.borrow();
-                            let data = arena.get(id).expect("found node exists");
-                            match kind {
-                                TraverseKind::All => {
-                                    stack.push_back(Value::Integer(i64::from(data.node_type)));
-                                    stack.push_back(Value::Integer(i64::from(data.subtype)));
-                                }
-                                TraverseKind::Type(_) => {
-                                    stack.push_back(Value::Integer(i64::from(data.subtype)));
-                                }
-                                TraverseKind::Char | TraverseKind::Glyph => {
-                                    let char = data
-                                        .fields
-                                        .get("char")
-                                        .and_then(|value| match value {
-                                            NodeFieldValue::Int(value) => Some(*value),
-                                            _ => None,
-                                        })
-                                        .unwrap_or(0);
-                                    let font = data
-                                        .fields
-                                        .get("font")
-                                        .and_then(|value| match value {
-                                            NodeFieldValue::Int(value) => Some(*value),
-                                            _ => None,
-                                        })
-                                        .unwrap_or(0);
-                                    stack.push_back(Value::Integer(char));
-                                    stack.push_back(Value::Integer(font));
-                                }
-                                TraverseKind::List => {
-                                    stack.push_back(Value::Integer(i64::from(data.node_type)));
-                                    stack.push_back(Value::Integer(i64::from(data.subtype)));
-                                    let head = data
-                                        .fields
-                                        .get("head")
-                                        .and_then(|value| match value {
-                                            NodeFieldValue::NodeList(head) => Some(*head),
-                                            _ => None,
-                                        })
-                                        .unwrap_or(0);
-                                    stack.push_back(node_value(
-                                        ctx,
-                                        &iterator_state,
-                                        head,
-                                    ));
-                                }
-                            }
-                        }
-                        None => {
-                            stack.push_back(Value::Nil);
-                        }
-                    }
-                    Ok(CallbackReturn::Return)
-                });
-                if let Some(head) = head {
-                    stack.push_back(iterator.into_value(ctx));
-                    stack.push_back(node_value(ctx, &state, head));
-                    stack.push_back(Value::Nil);
-                } else {
-                    stack.push_back(iterator.into_value(ctx));
-                }
-                Ok(CallbackReturn::Return)
-            }
-        })
-    };
-    node_table.set_field(ctx, "traverse", make_traverse(TraverseKind::All));
-    node_table.set_field(
-        ctx,
-        "traverse_id",
-        Callback::from_fn(&ctx, {
-            let state = Rc::clone(state);
-            move |ctx, _, mut stack| {
-                let args = args_of(&mut stack);
-                let filter = args.first().copied().and_then(value_to_i64);
-                let head = args
-                    .get(1)
-                    .copied()
-                    .and_then(|value| node_id_arg(&state.arena.borrow(), value));
-                let kind = TraverseKind::Type(
-                    filter
-                        .and_then(|value| i32::try_from(value).ok())
-                        .unwrap_or(-1),
-                );
-                traverse_begin(ctx, &state, &mut stack, head, kind);
-                Ok(CallbackReturn::Return)
-            }
-        }),
-    );
-    for (name, kind) in [
-        ("traverse_char", TraverseKind::Char),
-        ("traverse_glyph", TraverseKind::Glyph),
-        ("traverse_list", TraverseKind::List),
-    ] {
-        node_table.set_field(
-            ctx,
-            name,
-            Callback::from_fn(&ctx, {
-                let state = Rc::clone(state);
-                move |ctx, _, mut stack| {
-                    let args = args_of(&mut stack);
-                    let head = args
-                        .first()
-                        .copied()
-                        .and_then(|value| node_id_arg(&state.arena.borrow(), value));
-                    traverse_begin(ctx, &state, &mut stack, head, kind);
-                    Ok(CallbackReturn::Return)
-                }
-            }),
-        );
-    }
+    install_traverse_apis(ctx, node_table, state, false);
     node_table.set_field(
         ctx,
         "first_glyph",
@@ -1921,7 +1951,6 @@ pub(crate) fn install_node_library<'gc>(
                 let found = find_next(&state.arena.borrow(), head, TraverseKind::Char)
                     .unwrap_or(0);
                 stack.push_back(node_value(ctx, &state, found));
-                stack.replace(ctx, found != 0);
                 Ok(CallbackReturn::Return)
             }
         }),
@@ -2241,7 +2270,11 @@ pub(crate) fn install_node_library<'gc>(
                 if attributes.is_empty() {
                     stack.push_back(Value::Nil);
                 } else {
-                    let id = state.arena.borrow_mut().create(40, 0);
+                    let id = state
+                        .arena
+                        .borrow_mut()
+                        .create(40, 0)
+                        .map_err(|message| lua_error(ctx, message))?;
                     if let Some(node) = state.arena.borrow_mut().get_mut(id) {
                         for (key, value) in attributes {
                             node.attributes.insert(key, value);
@@ -2388,17 +2421,7 @@ pub(crate) fn install_node_library<'gc>(
             let state = Rc::clone(state);
             move |ctx, _, mut stack| {
                 let args = args_of(&mut stack);
-                let mut snapshots = Vec::new();
-                for value in args {
-                    if let Some(id) = node_id_arg(&state.arena.borrow(), value) {
-                        snapshots.extend(state.arena.borrow().snapshots(id));
-                    } else if !matches!(value, Value::Nil) {
-                        return Err(lua_error(ctx, "node expected"));
-                    }
-                }
-                let result = state.host.borrow_mut().node_write(&snapshots);
-                result.map_err(|message| lua_error(ctx, message))?;
-                Ok(CallbackReturn::Return)
+                write_nodes(ctx, &state, &args, false)
             }
         }),
     );
@@ -2408,7 +2431,7 @@ pub(crate) fn install_node_library<'gc>(
         Callback::from_fn(&ctx, {
             let state = Rc::clone(state);
             move |ctx, _, mut stack| {
-                pack_callback(ctx, &state, &mut stack, false)
+                pack_callback(ctx, &state, &mut stack, false, false)
             }
         }),
     );
@@ -2418,7 +2441,7 @@ pub(crate) fn install_node_library<'gc>(
         Callback::from_fn(&ctx, {
             let state = Rc::clone(state);
             move |ctx, _, mut stack| {
-                pack_callback(ctx, &state, &mut stack, true)
+                pack_callback(ctx, &state, &mut stack, true, false)
             }
         }),
     );
@@ -2694,7 +2717,7 @@ pub(crate) fn install_node_library<'gc>(
     direct.set_field(ctx, "getfield", direct_getter(true));
     direct.set_field(ctx, "setfield", setfield(true));
     direct.set_field(ctx, "has_field", has_field);
-    add_direct_apis(ctx, &direct, state);
+    add_direct_apis(ctx, &direct, state, &node_table);
     node_table.set_field(ctx, "direct", direct);
 
     // TEX_LIBRARY's `node.copy_list` tries this first for node userdata and
@@ -2852,12 +2875,119 @@ fn find_next(arena: &NodeArena, start: u32, kind: TraverseKind) -> Option<u32> {
     None
 }
 
+fn node_out<'gc>(ctx: Context<'gc>, state: &Rc<NodeState>, id: u32, direct: bool) -> Value<'gc> {
+    if direct {
+        Value::Integer(i64::from(id))
+    } else {
+        node_value(ctx, state, id)
+    }
+}
+
+fn make_traverse_callback<'gc>(
+    ctx: Context<'gc>,
+    state: &Rc<NodeState>,
+    kind: TraverseKind,
+    direct: bool,
+) -> Callback<'gc> {
+    Callback::from_fn(&ctx, {
+        let state = Rc::clone(state);
+        move |ctx, _, mut stack| {
+            let args = args_of(&mut stack);
+            let head = args
+                .first()
+                .copied()
+                .and_then(|value| node_id_arg(&state.arena.borrow(), value));
+            let iterator_state = Rc::clone(&state);
+            let iterator = Callback::from_fn(&ctx, move |ctx, _, mut stack| {
+                let iter_args = args_of(&mut stack);
+                let state_value = iter_args.first().copied().unwrap_or(Value::Nil);
+                let control = iter_args.get(1).copied().unwrap_or(Value::Nil);
+                let start = node_id_arg(&iterator_state.arena.borrow(), state_value);
+                let current = if matches!(control, Value::Nil) {
+                    start.unwrap_or(0)
+                } else {
+                    node_id_arg(&iterator_state.arena.borrow(), control)
+                        .map_or(0, |id| node_next(&iterator_state.arena.borrow(), id))
+                };
+                let found = find_next(&iterator_state.arena.borrow(), current, kind);
+                match found {
+                    Some(id) => {
+                        stack.push_back(node_out(ctx, &iterator_state, id, direct));
+                        let arena = iterator_state.arena.borrow();
+                        let data = arena.get(id).expect("found node exists");
+                        match kind {
+                            TraverseKind::All => {
+                                stack.push_back(Value::Integer(i64::from(data.node_type)));
+                                stack.push_back(Value::Integer(i64::from(data.subtype)));
+                            }
+                            TraverseKind::Type(_) => {
+                                stack.push_back(Value::Integer(i64::from(data.subtype)));
+                            }
+                            TraverseKind::Char | TraverseKind::Glyph => {
+                                let char = data
+                                    .fields
+                                    .get("char")
+                                    .and_then(|value| match value {
+                                        NodeFieldValue::Int(value) => Some(*value),
+                                        _ => None,
+                                    })
+                                    .unwrap_or(0);
+                                let font = data
+                                    .fields
+                                    .get("font")
+                                    .and_then(|value| match value {
+                                        NodeFieldValue::Int(value) => Some(*value),
+                                        _ => None,
+                                    })
+                                    .unwrap_or(0);
+                                stack.push_back(Value::Integer(char));
+                                stack.push_back(Value::Integer(font));
+                            }
+                            TraverseKind::List => {
+                                stack.push_back(Value::Integer(i64::from(data.node_type)));
+                                stack.push_back(Value::Integer(i64::from(data.subtype)));
+                                let list_head = data
+                                    .fields
+                                    .get("head")
+                                    .and_then(|value| match value {
+                                        NodeFieldValue::NodeList(head) => Some(*head),
+                                        _ => None,
+                                    })
+                                    .unwrap_or(0);
+                                stack.push_back(node_out(
+                                    ctx,
+                                    &iterator_state,
+                                    list_head,
+                                    direct,
+                                ));
+                            }
+                        }
+                    }
+                    None => {
+                        stack.push_back(Value::Nil);
+                    }
+                }
+                Ok(CallbackReturn::Return)
+            });
+            if let Some(head) = head {
+                stack.push_back(iterator.into_value(ctx));
+                stack.push_back(node_out(ctx, &state, head, direct));
+                stack.push_back(Value::Nil);
+            } else {
+                stack.push_back(iterator.into_value(ctx));
+            }
+            Ok(CallbackReturn::Return)
+        }
+    })
+}
+
 fn traverse_begin<'gc>(
     ctx: Context<'gc>,
     state: &Rc<NodeState>,
     stack: &mut piccolo::Stack<'gc, '_>,
     head: Option<u32>,
     kind: TraverseKind,
+    direct: bool,
 ) {
     let iterator_state = Rc::clone(state);
     let iterator = Callback::from_fn(&ctx, move |ctx, _, mut stack| {
@@ -2873,7 +3003,7 @@ fn traverse_begin<'gc>(
         };
         let found = find_next(&iterator_state.arena.borrow(), current, kind);
         if let Some(id) = found {
-            stack.push_back(node_value(ctx, &iterator_state, id));
+            stack.push_back(node_out(ctx, &iterator_state, id, direct));
             let arena = iterator_state.arena.borrow();
             let data = arena.get(id).expect("found node exists");
             match kind {
@@ -2915,7 +3045,7 @@ fn traverse_begin<'gc>(
                             _ => None,
                         })
                         .unwrap_or(0);
-                    stack.push_back(node_value(ctx, &iterator_state, list_head));
+                    stack.push_back(node_out(ctx, &iterator_state, list_head, direct));
                 }
             }
         } else {
@@ -2925,11 +3055,112 @@ fn traverse_begin<'gc>(
     });
     if let Some(head) = head {
         stack.push_back(iterator.into_value(ctx));
-        stack.push_back(node_value(ctx, state, head));
+        stack.push_back(node_out(ctx, state, head, direct));
         stack.push_back(Value::Nil);
     } else {
         stack.push_back(iterator.into_value(ctx));
     }
+}
+
+fn install_traverse_apis<'gc>(
+    ctx: Context<'gc>,
+    table: Table<'gc>,
+    state: &Rc<NodeState>,
+    direct: bool,
+) {
+    table.set_field(
+        ctx,
+        "traverse",
+        make_traverse_callback(ctx, state, TraverseKind::All, direct),
+    );
+    table.set_field(
+        ctx,
+        "traverse_id",
+        Callback::from_fn(&ctx, {
+            let state = Rc::clone(state);
+            move |ctx, _, mut stack| {
+                let args = args_of(&mut stack);
+                let filter = args.first().copied().and_then(value_to_i64);
+                let head = args
+                    .get(1)
+                    .copied()
+                    .and_then(|value| node_id_arg(&state.arena.borrow(), value));
+                let kind = TraverseKind::Type(
+                    filter
+                        .and_then(|value| i32::try_from(value).ok())
+                        .unwrap_or(-1),
+                );
+                traverse_begin(ctx, &state, &mut stack, head, kind, direct);
+                Ok(CallbackReturn::Return)
+            }
+        }),
+    );
+    for (name, kind) in [
+        ("traverse_char", TraverseKind::Char),
+        ("traverse_glyph", TraverseKind::Glyph),
+        ("traverse_list", TraverseKind::List),
+    ] {
+        table.set_field(
+            ctx,
+            name,
+            Callback::from_fn(&ctx, {
+                let state = Rc::clone(state);
+                move |ctx, _, mut stack| {
+                    let args = args_of(&mut stack);
+                    let head = args
+                        .first()
+                        .copied()
+                        .and_then(|value| node_id_arg(&state.arena.borrow(), value));
+                    traverse_begin(ctx, &state, &mut stack, head, kind, direct);
+                    Ok(CallbackReturn::Return)
+                }
+            }),
+        );
+    }
+}
+
+fn collect_node_snapshots(
+    arena: &NodeArena,
+    args: &[Value<'_>],
+    direct: bool,
+) -> Result<Vec<NodeSnapshot>, String> {
+    let mut snapshots = Vec::new();
+    for value in args {
+        if matches!(value, Value::Nil) {
+            continue;
+        }
+        match node_id_arg(arena, *value) {
+            Some(id) => snapshots.extend(arena.snapshots(id)),
+            None if direct => return Err("node id expected".to_string()),
+            None => return Err("node expected".to_string()),
+        }
+    }
+    Ok(snapshots)
+}
+
+fn write_nodes<'gc>(
+    ctx: Context<'gc>,
+    state: &Rc<NodeState>,
+    args: &[Value<'gc>],
+    direct: bool,
+) -> Result<CallbackReturn<'gc>, LuaError<'gc>> {
+    let snapshots = {
+        let arena = state.arena.borrow();
+        collect_node_snapshots(&arena, args, direct).map_err(|message| lua_error(ctx, message))?
+    };
+    if snapshots.is_empty() {
+        return Ok(CallbackReturn::Return);
+    }
+    state
+        .host
+        .borrow_mut()
+        .node_write(&snapshots)
+        .map_err(|message| lua_error(ctx, message))?;
+    state
+        .ops
+        .borrow_mut()
+        .push(NodeOp::Write { nodes: snapshots });
+    Ok(CallbackReturn::Return)
 }
 
 fn pack_callback<'gc>(
@@ -2937,6 +3168,7 @@ fn pack_callback<'gc>(
     state: &Rc<NodeState>,
     stack: &mut piccolo::Stack<'gc, '_>,
     vertical: bool,
+    direct: bool,
 ) -> Result<CallbackReturn<'gc>, LuaError<'gc>> {
     let args = args_of(stack);
     let head = args
@@ -2963,7 +3195,7 @@ fn pack_callback<'gc>(
         state.host.borrow_mut().node_hpack(head, &spec)
     };
     match result {
-        Ok(head) => stack.push_back(node_value(ctx, state, head)),
+        Ok(head) => stack.push_back(node_out(ctx, state, head, direct)),
         Err(message) => return Err(lua_error(ctx, message)),
     }
     Ok(CallbackReturn::Return)
@@ -2973,6 +3205,7 @@ fn add_direct_apis<'gc>(
     ctx: Context<'gc>,
     direct: &Table<'gc>,
     state: &Rc<NodeState>,
+    node_table: &Table<'gc>,
 ) {
     direct.set_field(
         ctx,
@@ -2981,25 +3214,28 @@ fn add_direct_apis<'gc>(
             let state = Rc::clone(state);
             move |ctx, _, mut stack| {
                 let args = args_of(&mut stack);
-                let node_type = args.first().copied().and_then(node_type_arg);
-                let Some(node_type) = node_type else {
-                    return Err(lua_error(ctx, "invalid node id for creating new node"));
-                };
-                let subtype = args
-                    .get(1)
-                    .copied()
-                    .and_then(|value| {
-                        value_to_i64(value)
-                            .and_then(|number| i32::try_from(number).ok())
-                            .or_else(|| value_to_string(value).and_then(|name| whatsit_id(&name)))
-                    })
-                    .unwrap_or(0);
-                let id = state.arena.borrow_mut().create(node_type, subtype);
+                let (node_type, subtype) =
+                    new_node_args(&args).map_err(|message| lua_error(ctx, message))?;
+                let id = state
+                    .arena
+                    .borrow_mut()
+                    .create(node_type, subtype)
+                    .map_err(|message| lua_error(ctx, message))?;
                 stack.replace(ctx, i64::from(id));
                 Ok(CallbackReturn::Return)
             }
         }),
     );
+    for name in ["type", "types", "fields", "subtypes", "values"] {
+        let value = node_table.get_value(ctx, name);
+        if !matches!(value, Value::Nil) {
+            direct.set_field(ctx, name, value);
+        }
+    }
+    install_convenience_accessors(ctx, *direct, state, true);
+    install_whd(ctx, *direct, state, true);
+    install_glue_apis(ctx, *direct, state, true);
+
     direct.set_field(
         ctx,
         "getid",
@@ -3011,7 +3247,13 @@ fn add_direct_apis<'gc>(
                     .first()
                     .copied()
                     .and_then(|value| node_id_arg(&state.arena.borrow(), value))
-                    .and_then(|id| state.arena.borrow().get(id).map(|node| i64::from(node.node_type)));
+                    .and_then(|id| {
+                        state
+                            .arena
+                            .borrow()
+                            .get(id)
+                            .map(|node| i64::from(node.node_type))
+                    });
                 stack.push_back(match value {
                     Some(value) => Value::Integer(value),
                     None => Value::Nil,
@@ -3031,7 +3273,13 @@ fn add_direct_apis<'gc>(
                     .first()
                     .copied()
                     .and_then(|value| node_id_arg(&state.arena.borrow(), value))
-                    .and_then(|id| state.arena.borrow().get(id).map(|node| i64::from(node.subtype)));
+                    .and_then(|id| {
+                        state
+                            .arena
+                            .borrow()
+                            .get(id)
+                            .map(|node| i64::from(node.subtype))
+                    });
                 stack.push_back(match value {
                     Some(value) => Value::Integer(value),
                     None => Value::Nil,
@@ -3050,12 +3298,8 @@ fn add_direct_apis<'gc>(
                 let yes = args
                     .first()
                     .copied()
-                    .and_then(value_to_i64)
-                    .is_some_and(|id| {
-                        id > 0
-                            && id <= u32::MAX as i64
-                            && state.arena.borrow().contains(id as u32)
-                    });
+                    .and_then(|value| node_id_arg(&state.arena.borrow(), value))
+                    .is_some();
                 stack.replace(ctx, yes);
                 Ok(CallbackReturn::Return)
             }
@@ -3071,9 +3315,8 @@ fn add_direct_apis<'gc>(
                 let next = args
                     .first()
                     .copied()
-                    .and_then(value_to_i64)
-                    .filter(|id| *id > 0 && *id <= u32::MAX as i64)
-                    .map_or(0, |id| node_next(&state.arena.borrow(), id as u32));
+                    .and_then(|value| node_id_arg(&state.arena.borrow(), value))
+                    .map_or(0, |id| node_next(&state.arena.borrow(), id));
                 stack.replace(ctx, i64::from(next));
                 Ok(CallbackReturn::Return)
             }
@@ -3089,9 +3332,8 @@ fn add_direct_apis<'gc>(
                 let prev = args
                     .first()
                     .copied()
-                    .and_then(value_to_i64)
-                    .filter(|id| *id > 0 && *id <= u32::MAX as i64)
-                    .map_or(0, |id| node_prev(&state.arena.borrow(), id as u32));
+                    .and_then(|value| node_id_arg(&state.arena.borrow(), value))
+                    .map_or(0, |id| node_prev(&state.arena.borrow(), id));
                 stack.replace(ctx, i64::from(prev));
                 Ok(CallbackReturn::Return)
             }
@@ -3107,9 +3349,7 @@ fn add_direct_apis<'gc>(
                 let id = args
                     .first()
                     .copied()
-                    .and_then(value_to_i64)
-                    .filter(|id| *id > 0 && *id <= u32::MAX as i64)
-                    .map(|id| id as u32);
+                    .and_then(|value| node_id_arg(&state.arena.borrow(), value));
                 let (prev, next) = id.map_or((0, 0), |id| {
                     let arena = state.arena.borrow();
                     (node_prev(&arena, id), node_next(&arena, id))
@@ -3120,9 +3360,37 @@ fn add_direct_apis<'gc>(
             }
         }),
     );
+    for (name, field) in [("setnext", "next"), ("setprev", "prev")] {
+        direct.set_field(
+            ctx,
+            name,
+            Callback::from_fn(&ctx, {
+                let state = Rc::clone(state);
+                move |ctx, _, mut stack| {
+                    let args = args_of(&mut stack);
+                    let id = args
+                        .first()
+                        .copied()
+                        .and_then(|value| node_id_arg(&state.arena.borrow(), value));
+                    if let Some(id) = id {
+                        let target = args.get(1).copied().unwrap_or(Value::Nil);
+                        write_field_mode(
+                            &mut state.arena.borrow_mut(),
+                            id,
+                            field,
+                            target,
+                            true,
+                        )
+                        .map_err(|message| lua_error(ctx, message))?;
+                    }
+                    Ok(CallbackReturn::Return)
+                }
+            }),
+        );
+    }
     direct.set_field(
         ctx,
-        "setnext",
+        "setboth",
         Callback::from_fn(&ctx, {
             let state = Rc::clone(state);
             move |ctx, _, mut stack| {
@@ -3130,13 +3398,26 @@ fn add_direct_apis<'gc>(
                 let id = args
                     .first()
                     .copied()
-                    .and_then(value_to_i64)
-                    .filter(|id| *id > 0 && *id <= u32::MAX as i64)
-                    .map(|id| id as u32);
+                    .and_then(|value| node_id_arg(&state.arena.borrow(), value));
                 if let Some(id) = id {
-                    let target = args.get(1).copied().unwrap_or(Value::Nil);
-                    write_field(&mut state.arena.borrow_mut(), id, "next", target)
-                        .map_err(|message| lua_error(ctx, message))?;
+                    let prev = args.get(1).copied().unwrap_or(Value::Nil);
+                    let next = args.get(2).copied().unwrap_or(Value::Nil);
+                    write_field_mode(
+                        &mut state.arena.borrow_mut(),
+                        id,
+                        "prev",
+                        prev,
+                        true,
+                    )
+                    .map_err(|message| lua_error(ctx, message))?;
+                    write_field_mode(
+                        &mut state.arena.borrow_mut(),
+                        id,
+                        "next",
+                        next,
+                        true,
+                    )
+                    .map_err(|message| lua_error(ctx, message))?;
                 }
                 Ok(CallbackReturn::Return)
             }
@@ -3144,7 +3425,7 @@ fn add_direct_apis<'gc>(
     );
     direct.set_field(
         ctx,
-        "setprev",
+        "free",
         Callback::from_fn(&ctx, {
             let state = Rc::clone(state);
             move |ctx, _, mut stack| {
@@ -3152,14 +3433,17 @@ fn add_direct_apis<'gc>(
                 let id = args
                     .first()
                     .copied()
-                    .and_then(value_to_i64)
-                    .filter(|id| *id > 0 && *id <= u32::MAX as i64)
-                    .map(|id| id as u32);
-                if let Some(id) = id {
-                    let target = args.get(1).copied().unwrap_or(Value::Nil);
-                    write_field(&mut state.arena.borrow_mut(), id, "prev", target)
-                        .map_err(|message| lua_error(ctx, message))?;
-                }
+                    .and_then(|value| node_id_arg(&state.arena.borrow(), value));
+                let next = id.and_then(|id| {
+                    let mut arena = state.arena.borrow_mut();
+                    let next = arena.get(id).map_or(0, |node| node.next);
+                    arena.remove(id);
+                    (next != 0).then_some(next)
+                });
+                stack.push_back(match next {
+                    Some(next) => Value::Integer(i64::from(next)),
+                    None => Value::Nil,
+                });
                 Ok(CallbackReturn::Return)
             }
         }),
@@ -3174,9 +3458,7 @@ fn add_direct_apis<'gc>(
                 let id = args
                     .first()
                     .copied()
-                    .and_then(value_to_i64)
-                    .filter(|id| *id > 0 && *id <= u32::MAX as i64)
-                    .map(|id| id as u32);
+                    .and_then(|value| node_id_arg(&state.arena.borrow(), value));
                 let copy = id.and_then(|id| {
                     let mut memo = BTreeMap::new();
                     state.arena.borrow_mut().clone_single(id, &mut memo)
@@ -3196,32 +3478,6 @@ fn add_direct_apis<'gc>(
             let state = Rc::clone(state);
             move |ctx, _, mut stack| {
                 let args = args_of(&mut stack);
-                let head = args.first().copied().and_then(value_to_i64).unwrap_or(0);
-                let stop = args.get(1).copied().and_then(value_to_i64).unwrap_or(0);
-                let copy = if head <= 0 || head > u32::MAX as i64 {
-                    None
-                } else {
-                    let mut memo = BTreeMap::new();
-                    state
-                        .arena
-                        .borrow_mut()
-                        .clone_chain(head as u32, stop as u32, &mut memo)
-                };
-                stack.push_back(match copy {
-                    Some(id) => Value::Integer(i64::from(id)),
-                    None => Value::Nil,
-                });
-                Ok(CallbackReturn::Return)
-            }
-        }),
-    );
-    direct.set_field(
-        ctx,
-        "copy_list_callback",
-        Callback::from_fn(&ctx, {
-            let state = Rc::clone(state);
-            move |ctx, _, mut stack| {
-                let args = args_of(&mut stack);
                 let head = args
                     .first()
                     .copied()
@@ -3233,11 +3489,14 @@ fn add_direct_apis<'gc>(
                     .unwrap_or(0);
                 let copy = head.and_then(|head| {
                     let mut memo = BTreeMap::new();
-                    state.arena.borrow_mut().clone_chain(head, stop, &mut memo)
+                    state
+                        .arena
+                        .borrow_mut()
+                        .clone_chain(head, stop, &mut memo)
                 });
                 stack.push_back(match copy {
-                    Some(id) => node_value(ctx, &state, id),
-                    None => Value::Nil,
+                    Some(id) if id != 0 => Value::Integer(i64::from(id)),
+                    _ => Value::Nil,
                 });
                 Ok(CallbackReturn::Return)
             }
@@ -3253,10 +3512,9 @@ fn add_direct_apis<'gc>(
                 if let Some(id) = args
                     .first()
                     .copied()
-                    .and_then(value_to_i64)
-                    .filter(|id| *id > 0 && *id <= u32::MAX as i64)
+                    .and_then(|value| node_id_arg(&state.arena.borrow(), value))
                 {
-                    state.arena.borrow_mut().remove(id as u32);
+                    state.arena.borrow_mut().remove(id);
                 }
                 Ok(CallbackReturn::Return)
             }
@@ -3272,10 +3530,9 @@ fn add_direct_apis<'gc>(
                 if let Some(id) = args
                     .first()
                     .copied()
-                    .and_then(value_to_i64)
-                    .filter(|id| *id > 0 && *id <= u32::MAX as i64)
+                    .and_then(|value| node_id_arg(&state.arena.borrow(), value))
                 {
-                    state.arena.borrow_mut().free_chain(id as u32);
+                    state.arena.borrow_mut().free_chain(id);
                 }
                 Ok(CallbackReturn::Return)
             }
@@ -3288,12 +3545,32 @@ fn add_direct_apis<'gc>(
             let state = Rc::clone(state);
             move |ctx, _, mut stack| {
                 let args = args_of(&mut stack);
-                let head = args.first().copied().and_then(value_to_i64).unwrap_or(0);
-                let tail = if head > 0 && head <= u32::MAX as i64 {
-                    state.arena.borrow().tail(head as u32).unwrap_or(0)
-                } else {
-                    0
-                };
+                let head = args
+                    .first()
+                    .copied()
+                    .and_then(|value| node_id_arg(&state.arena.borrow(), value));
+                let tail = head
+                    .and_then(|head| state.arena.borrow().tail(head))
+                    .unwrap_or(0);
+                stack.replace(ctx, i64::from(tail));
+                Ok(CallbackReturn::Return)
+            }
+        }),
+    );
+    direct.set_field(
+        ctx,
+        "slide",
+        Callback::from_fn(&ctx, {
+            let state = Rc::clone(state);
+            move |ctx, _, mut stack| {
+                let args = args_of(&mut stack);
+                let head = args
+                    .first()
+                    .copied()
+                    .and_then(|value| node_id_arg(&state.arena.borrow(), value));
+                let tail = head
+                    .and_then(|head| state.arena.borrow().tail(head))
+                    .unwrap_or(0);
                 stack.replace(ctx, i64::from(tail));
                 Ok(CallbackReturn::Return)
             }
@@ -3306,18 +3583,17 @@ fn add_direct_apis<'gc>(
             let state = Rc::clone(state);
             move |ctx, _, mut stack| {
                 let args = args_of(&mut stack);
-                let head = args.first().copied().and_then(value_to_i64).unwrap_or(0);
-                let stop = args.get(1).copied().and_then(value_to_i64).unwrap_or(0);
-                let count = if head > 0 && head <= u32::MAX as i64 {
-                    count_list(
-                        &state.arena.borrow(),
-                        head as u32,
-                        stop.max(0) as u32,
-                        None,
-                    )
-                } else {
-                    0
-                };
+                let head = args
+                    .first()
+                    .copied()
+                    .and_then(|value| node_id_arg(&state.arena.borrow(), value))
+                    .unwrap_or(0);
+                let stop = args
+                    .get(1)
+                    .copied()
+                    .and_then(|value| node_id_arg(&state.arena.borrow(), value))
+                    .unwrap_or(0);
+                let count = count_list(&state.arena.borrow(), head, stop, None);
                 stack.replace(ctx, count);
                 Ok(CallbackReturn::Return)
             }
@@ -3330,19 +3606,19 @@ fn add_direct_apis<'gc>(
             let state = Rc::clone(state);
             move |ctx, _, mut stack| {
                 let args = args_of(&mut stack);
-                let filter = args.first().copied().and_then(value_to_i64).unwrap_or(-1);
-                let head = args.get(1).copied().and_then(value_to_i64).unwrap_or(0);
-                let stop = args.get(2).copied().and_then(value_to_i64).unwrap_or(0);
-                let count = if head > 0 && head <= u32::MAX as i64 {
-                    count_list(
-                        &state.arena.borrow(),
-                        head as u32,
-                        stop.max(0) as u32,
-                        i32::try_from(filter).ok(),
-                    )
-                } else {
-                    0
-                };
+                let filter = args.first().copied().and_then(value_to_i64);
+                let head = args
+                    .get(1)
+                    .copied()
+                    .and_then(|value| node_id_arg(&state.arena.borrow(), value))
+                    .unwrap_or(0);
+                let stop = args
+                    .get(2)
+                    .copied()
+                    .and_then(|value| node_id_arg(&state.arena.borrow(), value))
+                    .unwrap_or(0);
+                let filter = filter.and_then(|number| i32::try_from(number).ok());
+                let count = count_list(&state.arena.borrow(), head, stop, filter);
                 stack.replace(ctx, count);
                 Ok(CallbackReturn::Return)
             }
@@ -3372,9 +3648,7 @@ fn add_direct_apis<'gc>(
                 let id = args
                     .first()
                     .copied()
-                    .and_then(value_to_i64)
-                    .filter(|id| *id > 0 && *id <= u32::MAX as i64)
-                    .map(|id| id as u32)
+                    .and_then(|value| node_id_arg(&state.arena.borrow(), value))
                     .unwrap_or(0);
                 stack.replace(ctx, node_value(ctx, &state, id));
                 Ok(CallbackReturn::Return)
@@ -3395,71 +3669,283 @@ fn add_direct_apis<'gc>(
             Ok(CallbackReturn::Return)
         }),
     );
+    install_traverse_apis(ctx, *direct, state, true);
+    for (name, kind) in [
+        ("first_glyph", TraverseKind::Char),
+        ("has_glyph", TraverseKind::Glyph),
+    ] {
+        direct.set_field(
+            ctx,
+            name,
+            Callback::from_fn(&ctx, {
+                let state = Rc::clone(state);
+                move |ctx, _, mut stack| {
+                    let args = args_of(&mut stack);
+                    let head = args
+                        .first()
+                        .copied()
+                        .and_then(|value| node_id_arg(&state.arena.borrow(), value))
+                        .unwrap_or(0);
+                    let found =
+                        find_next(&state.arena.borrow(), head, kind).unwrap_or(0);
+                    stack.push_back(node_out(ctx, &state, found, true));
+                    Ok(CallbackReturn::Return)
+                }
+            }),
+        );
+    }
     for name in [
-        "slide",
-        "type",
-        "types",
-        "new",
-        "copy",
-        "copy_list",
-        "free",
-        "getchar",
-        "setchar",
-        "getfont",
-        "setfont",
-        "getlist",
-        "setlist",
-        "getleader",
-        "setleader",
-        "getdisc",
-        "getbox",
-        "getwhd",
-        "setwhd",
-        "getwidth",
-        "setwidth",
-        "getheight",
-        "setheight",
-        "getdepth",
-        "setdepth",
-        "getfield",
-        "setfield",
-        "has_field",
-        "traverse",
-        "traverse_id",
-        "traverse_char",
-        "traverse_glyph",
-        "traverse_list",
-        "write",
-        "remove",
-        "insert_before",
-        "insert_after",
-        "has_attribute",
         "get_attribute",
         "set_attribute",
         "unset_attribute",
+        "has_attribute",
         "find_attribute",
-        "is_char",
-        "is_glyph",
-        "has_glyph",
-        "uses_font",
-        "first_glyph",
-        "last_node",
-        "dimensions",
-        "rangedimensions",
-        "hpack",
-        "vpack",
-        "kerning",
-        "ligaturing",
-        "hyphenating",
-        "mlist_to_hlist",
-        "end_of_math",
-        "family_font",
-        "is_zero_glue",
-        "effective_glue",
         "protect_glyph",
         "protect_glyphs",
         "unprotect_glyph",
         "unprotect_glyphs",
+        "is_zero_glue",
+        "uses_font",
+        "is_char",
+        "is_glyph",
+    ] {
+        let value = node_table.get_value(ctx, name);
+        if !matches!(value, Value::Nil) {
+            direct.set_field(ctx, name, value);
+        }
+    }
+    direct.set_field(
+        ctx,
+        "remove",
+        Callback::from_fn(&ctx, {
+            let state = Rc::clone(state);
+            move |ctx, _, mut stack| {
+                let args = args_of(&mut stack);
+                let head = args
+                    .first()
+                    .copied()
+                    .and_then(|value| node_id_arg(&state.arena.borrow(), value))
+                    .unwrap_or(0);
+                let current = args
+                    .get(1)
+                    .copied()
+                    .and_then(|value| node_id_arg(&state.arena.borrow(), value));
+                let (new_head, next) =
+                    remove_from_list(&mut state.arena.borrow_mut(), head, current);
+                stack.push_back(Value::Integer(i64::from(new_head)));
+                stack.push_back(Value::Integer(i64::from(next)));
+                Ok(CallbackReturn::Return)
+            }
+        }),
+    );
+    for (name, before) in [("insert_before", true), ("insert_after", false)] {
+        direct.set_field(
+            ctx,
+            name,
+            Callback::from_fn(&ctx, {
+                let state = Rc::clone(state);
+                move |ctx, _, mut stack| {
+                    let args = args_of(&mut stack);
+                    let head = args
+                        .first()
+                        .copied()
+                        .and_then(|value| node_id_arg(&state.arena.borrow(), value));
+                    let current = args
+                        .get(1)
+                        .copied()
+                        .and_then(|value| node_id_arg(&state.arena.borrow(), value));
+                    let new_node = args
+                        .get(2)
+                        .copied()
+                        .and_then(|value| node_id_arg(&state.arena.borrow(), value));
+                    let (returned_head, inserted) = if before {
+                        insert_before(
+                            &mut state.arena.borrow_mut(),
+                            head,
+                            current,
+                            new_node,
+                        )
+                    } else {
+                        insert_after(
+                            &mut state.arena.borrow_mut(),
+                            head,
+                            current,
+                            new_node,
+                        )
+                    };
+                    stack.push_back(Value::Integer(i64::from(returned_head)));
+                    stack.push_back(Value::Integer(i64::from(inserted)));
+                    Ok(CallbackReturn::Return)
+                }
+            }),
+        );
+    }
+    direct.set_field(
+        ctx,
+        "write",
+        Callback::from_fn(&ctx, {
+            let state = Rc::clone(state);
+            move |ctx, _, mut stack| {
+                let args = args_of(&mut stack);
+                write_nodes(ctx, &state, &args, true)
+            }
+        }),
+    );
+    direct.set_field(
+        ctx,
+        "hpack",
+        Callback::from_fn(&ctx, {
+            let state = Rc::clone(state);
+            move |ctx, _, mut stack| pack_callback(ctx, &state, &mut stack, false, true)
+        }),
+    );
+    direct.set_field(
+        ctx,
+        "vpack",
+        Callback::from_fn(&ctx, {
+            let state = Rc::clone(state);
+            move |ctx, _, mut stack| pack_callback(ctx, &state, &mut stack, true, true)
+        }),
+    );
+    direct.set_field(
+        ctx,
+        "kerning",
+        Callback::from_fn(&ctx, {
+            let state = Rc::clone(state);
+            move |ctx, _, mut stack| {
+                let args = args_of(&mut stack);
+                let head = args
+                    .first()
+                    .copied()
+                    .and_then(|value| node_id_arg(&state.arena.borrow(), value))
+                    .unwrap_or(0);
+                let result = state.host.borrow_mut().node_kerning(head);
+                match result {
+                    Ok(head) => stack.push_back(node_out(ctx, &state, head, true)),
+                    Err(message) => return Err(lua_error(ctx, message)),
+                }
+                Ok(CallbackReturn::Return)
+            }
+        }),
+    );
+    direct.set_field(
+        ctx,
+        "ligaturing",
+        Callback::from_fn(&ctx, {
+            let state = Rc::clone(state);
+            move |ctx, _, mut stack| {
+                let args = args_of(&mut stack);
+                let head = args
+                    .first()
+                    .copied()
+                    .and_then(|value| node_id_arg(&state.arena.borrow(), value))
+                    .unwrap_or(0);
+                let result = state.host.borrow_mut().node_ligaturing(head);
+                match result {
+                    Ok(head) => stack.push_back(node_out(ctx, &state, head, true)),
+                    Err(message) => return Err(lua_error(ctx, message)),
+                }
+                Ok(CallbackReturn::Return)
+            }
+        }),
+    );
+    direct.set_field(
+        ctx,
+        "hyphenating",
+        Callback::from_fn(&ctx, {
+            let state = Rc::clone(state);
+            move |ctx, _, mut stack| {
+                let args = args_of(&mut stack);
+                let head = args
+                    .first()
+                    .copied()
+                    .and_then(|value| node_id_arg(&state.arena.borrow(), value))
+                    .unwrap_or(0);
+                let tail = args
+                    .get(1)
+                    .copied()
+                    .and_then(|value| node_id_arg(&state.arena.borrow(), value));
+                let result = state.host.borrow_mut().node_hyphenating(head, tail);
+                match result {
+                    Ok((head, tail)) => {
+                        stack.push_back(node_out(ctx, &state, head.unwrap_or(0), true));
+                        stack.push_back(node_out(ctx, &state, tail.unwrap_or(0), true));
+                    }
+                    Err(message) => return Err(lua_error(ctx, message)),
+                }
+                Ok(CallbackReturn::Return)
+            }
+        }),
+    );
+    direct.set_field(
+        ctx,
+        "mlist_to_hlist",
+        Callback::from_fn(&ctx, {
+            let state = Rc::clone(state);
+            move |ctx, _, mut stack| {
+                let args = args_of(&mut stack);
+                let head = args
+                    .first()
+                    .copied()
+                    .and_then(|value| node_id_arg(&state.arena.borrow(), value))
+                    .unwrap_or(0);
+                let style = args
+                    .get(1)
+                    .copied()
+                    .and_then(value_to_string)
+                    .unwrap_or_else(|| "text".to_string());
+                let penalties = matches!(args.get(2).copied(), Some(Value::Boolean(true)));
+                let result = state
+                    .host
+                    .borrow_mut()
+                    .node_mlist_to_hlist(head, &style, penalties);
+                match result {
+                    Ok(head) => stack.push_back(node_out(ctx, &state, head, true)),
+                    Err(message) => return Err(lua_error(ctx, message)),
+                }
+                Ok(CallbackReturn::Return)
+            }
+        }),
+    );
+    direct.set_field(
+        ctx,
+        "current_attr",
+        Callback::from_fn(&ctx, {
+            let state = Rc::clone(state);
+            move |ctx, _, mut stack| {
+                let attributes = {
+                    let mut host = state.host.borrow_mut();
+                    host.node_current_attributes()
+                        .map_err(|message| lua_error(ctx, message))?
+                };
+                if attributes.is_empty() {
+                    stack.push_back(Value::Nil);
+                } else {
+                    let id = state
+                        .arena
+                        .borrow_mut()
+                        .create(40, 0)
+                        .map_err(|message| lua_error(ctx, message))?;
+                    if let Some(node) = state.arena.borrow_mut().get_mut(id) {
+                        for (key, value) in attributes {
+                            node.attributes.insert(key, value);
+                        }
+                    }
+                    stack.push_back(node_out(ctx, &state, id, true));
+                }
+                Ok(CallbackReturn::Return)
+            }
+        }),
+    );
+
+    for name in [
+        "dimensions",
+        "rangedimensions",
+        "last_node",
+        "end_of_math",
+        "family_font",
+        "is_zero_glue",
+        "effective_glue",
         "setglue",
         "getglue",
         "getproperty",
@@ -3473,14 +3959,8 @@ fn add_direct_apis<'gc>(
         "prepend_prevdepth",
         "make_extensible",
         "fix_node_lists",
-        "current_attr",
-        "tail",
-        "length",
-        "count",
     ] {
         if matches!(direct.get_value(ctx, name), Value::Nil) {
-            let label = format!("node.direct.{name}");
-            let static_label: &'static str = Box::leak(label.into_boxed_str());
             direct.set_field(
                 ctx,
                 name,
@@ -3488,7 +3968,7 @@ fn add_direct_apis<'gc>(
                     Err(lua_error(
                         ctx,
                         format!(
-                            "prelum-lua: {static_label} requires a host hook (none installed)"
+                            "prelum-lua: node.direct.{name} requires a host hook (none installed)"
                         ),
                     ))
                 }),

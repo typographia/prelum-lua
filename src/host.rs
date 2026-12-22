@@ -9,11 +9,14 @@
 //! silently dropping data.
 
 use core::fmt;
+#[cfg(feature = "lua")]
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+#[cfg(feature = "lua")]
 use std::rc::Rc;
 
 /// The host cell shared by the interpreter and the LuaTeX libraries.
+#[cfg(feature = "lua")]
 pub(crate) type SharedHost = Rc<RefCell<Box<dyn Host>>>;
 
 /// The deterministic error a missing host hook returns.

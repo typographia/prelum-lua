@@ -50,6 +50,11 @@ pub struct Output {
     pub primitives: Vec<(String, String)>,
     /// The box registers the chunk moved, in the order it moved them.
     pub boxes: Vec<BoxMove>,
+    /// The node operations the chunk requested, in the order it asked for
+    /// them.  A node write is a copy of the chunk's own node lists, never a
+    /// pointer into the interpreter's arena; the engine applies the reported
+    /// snapshots after the chunk like any other boundary report.
+    pub node_ops: Vec<NodeOp>,
     /// The token registers the chunk set, as `(register, text)`.  The engine
     /// reads each text as `\toks<n>={text}` would read it, with the catcodes
     /// in force, which is why the assignment happens after the chunk.
@@ -94,6 +99,18 @@ pub enum BoxMove {
     Write { register: u16, handle: u32 },
     /// `tex.box[n] = nil`.
     Clear { register: u16 },
+}
+
+/// One engine-facing node operation a chunk asked for.
+///
+/// The interpreter owns its own scratch node arena; a write is reported as a
+/// copy (snapshots) so the engine can apply it after the chunk without the
+/// chunk ever holding a pointer into engine state (ARCH-TODO §1).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum NodeOp {
+    /// `node.write(...)` / `node.direct.write(...)` asked to write these node
+    /// chains, in the order the arguments were given.
+    Write { nodes: Vec<NodeSnapshot> },
 }
 
 /// Where the bytes a chunk wrote go.
@@ -146,7 +163,6 @@ mod cattables;
 #[cfg(feature = "lua")]
 mod format;
 
-#[cfg(feature = "lua")]
 pub mod host;
 
 #[cfg(feature = "lua")]
@@ -192,7 +208,6 @@ pub fn token_command_id(name: &str) -> Option<i32> {
         .map(|index| index as i32)
 }
 
-#[cfg(feature = "lua")]
 pub use host::{
     CallbackState, CallbackValue, GlueSpec, Host, NodeFieldValue, NodePackSpec, NodeSnapshot,
     NoHost, PdfValue, TexKind, TexRegister, TexValue, TokenData, TokenScanRequest,

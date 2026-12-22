@@ -265,17 +265,22 @@ function tex.tprint(...)
   end
 end
 -- The one node operation pgf's binding needs: a handle for a copy.  A real
--- node list is not what this engine has, but a copy is a copy.
+-- node list is not what this engine has, but a copy is a copy.  Node values
+-- go through the interpreter's node arena; numeric handles are box-register
+-- handles from `tex.box` and move through the box report.
 node = node or {}
-function node.copy_list(handle)
-  if handle == nil then return nil end
+function node.copy_list(head, stop)
+  if head == nil then return nil end
   if node._copy_list_node then
-    local copy = node._copy_list_node(handle)
+    local copy = node._copy_list_node(head, stop)
     if copy ~= nil then return copy end
   end
-  next_handle = next_handle + 1
-  box_copy(handle, next_handle)
-  return next_handle
+  if type(head) == 'number' then
+    next_handle = next_handle + 1
+    box_copy(head, next_handle)
+    return next_handle
+  end
+  return nil
 end
 -- pgf's Lua half asks the trees for a module by path, the way
 -- `kpse.find_file` does.
@@ -794,6 +799,9 @@ pub struct Lua {
     defined: Rc<RefCell<Vec<(String, String)>>>,
     /// The box moves the chunk asked for, in order.
     moved: Rc<RefCell<Vec<BoxMove>>>,
+    /// The node state (arena and reported node operations) shared with the
+    /// node library callbacks.
+    node_state: Rc<crate::node::NodeState>,
     /// The token registers the chunk set, in order, as requests.
     toks_out: Rc<RefCell<Vec<(u16, String)>>>,
     /// The token registers the engine handed over, by number.
@@ -1168,6 +1176,7 @@ impl Lua {
             out,
             defined,
             moved,
+            node_state,
             toks_out,
             toks_in,
             reads_out,
@@ -1195,6 +1204,7 @@ impl Lua {
         self.out.borrow_mut().clear();
         self.defined.borrow_mut().clear();
         self.moved.borrow_mut().clear();
+        self.node_state.clear_ops();
         self.toks_out.borrow_mut().clear();
         self.reads_out.borrow_mut().clear();
         let exec = self
@@ -1214,6 +1224,7 @@ impl Lua {
             chunks: core::mem::take(&mut *self.out.borrow_mut()),
             primitives: core::mem::take(&mut *self.defined.borrow_mut()),
             boxes: core::mem::take(&mut *self.moved.borrow_mut()),
+            node_ops: self.node_state.take_ops(),
             toks: core::mem::take(&mut *self.toks_out.borrow_mut()),
             reads: core::mem::take(&mut *self.reads_out.borrow_mut()),
         })
