@@ -13,6 +13,7 @@
 //! and the host's answer is `kpse`/`loadfile`.
 
 use core::cell::RefCell;
+use std::path::Path;
 use std::rc::Rc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -21,15 +22,16 @@ use piccolo::{
     Table, Value,
 };
 
+use crate::native::{load_cached, ChunkCache};
+use crate::roots::Roots;
+
 type Reads = Rc<RefCell<Vec<(String, Option<String>)>>>;
 
 /// A machine fact a previous run recorded, when this run is a replay.
 fn recorded(reads: &Reads, name: &str) -> Option<Option<String>> {
-    reads
-        .borrow()
-        .iter()
-        .find(|(key, _)| key == name)
-        .map(|(_, value)| value.clone())
+    let mut reads = reads.borrow_mut();
+    let at = reads.iter().position(|(key, _)| key == name)?;
+    Some(reads.remove(at).1)
 }
 
 /// Note a machine fact this run read, so the run says what it depended on.
@@ -38,7 +40,14 @@ fn record(reads: &Reads, name: String, value: Option<String>) {
 }
 
 /// The interpreter's start, for `os.clock`.
-pub(crate) fn install<'gc>(ctx: Context<'gc>, start: Instant, reads_in: Reads, reads_out: Reads) {
+pub(crate) fn install<'gc>(
+    ctx: Context<'gc>,
+    start: Instant,
+    reads_in: Reads,
+    reads_out: Reads,
+    cache: Rc<RefCell<ChunkCache>>,
+    roots: Rc<Roots>,
+) {
     let string: Table = ctx
         .globals()
         .get(ctx, "string")
@@ -51,6 +60,95 @@ pub(crate) fn install<'gc>(ctx: Context<'gc>, start: Instant, reads_in: Reads, r
 
     let os = os_library(ctx, start, reads_in, reads_out);
     ctx.set_global("os", os);
+
+    let lfs = Table::new(&ctx);
+    lfs.set_field(
+        ctx,
+        "attributes",
+        Callback::from_fn(&ctx, move |ctx, _, mut stack| {
+            let args: Vec<Value> = stack.drain(..).collect();
+            let name = args.first().copied().and_then(|value| match value {
+                Value::String(text) => Some(
+                    String::from_utf8_lossy(text.as_bytes()).into_owned(),
+                ),
+                _ => None,
+            });
+            let field = args.get(1).copied().and_then(|value| match value {
+                Value::String(text) => {
+                    Some(String::from_utf8_lossy(text.as_bytes()).into_owned())
+                }
+                _ => None,
+            });
+            let metadata = name
+                .as_deref()
+                .map(Path::new)
+                .filter(|path| roots.contains(path))
+                .and_then(|path| std::fs::metadata(path).ok());
+            let Some(metadata) = metadata else {
+                stack.push_back(Value::Nil);
+                return Ok(CallbackReturn::Return);
+            };
+            let size = metadata.len() as i64;
+            let modification = metadata
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |elapsed| elapsed.as_secs() as i64);
+            let mode = if metadata.is_dir() { "directory" } else { "file" };
+            match field.as_deref() {
+                Some("size") => stack.push_back(Value::Integer(size)),
+                Some("modification") => stack.push_back(Value::Integer(modification)),
+                Some("mode") => stack.push_back(ctx.intern(mode.as_bytes()).into_value(ctx)),
+                Some(_) => stack.push_back(Value::Nil),
+                None => {
+                    let table = Table::new(&ctx);
+                    table.set_field(ctx, "size", size);
+                    table.set_field(ctx, "modification", modification);
+                    table.set_field(ctx, "mode", mode);
+                    stack.push_back(table.into_value(ctx));
+                }
+            }
+            Ok(CallbackReturn::Return)
+        }),
+    );
+    ctx.set_global("lfs", lfs);
+
+    let md5 = Table::new(&ctx);
+    md5.set_field(
+        ctx,
+        "sum",
+        Callback::from_fn(&ctx, |ctx, _, mut stack| {
+            let args: Vec<Value> = stack.drain(..).collect();
+            let Value::String(text) = args.first().copied().unwrap_or(Value::Nil) else {
+                return Err("bad argument #1 to 'sum' (string expected)"
+                    .into_value(ctx)
+                    .into());
+            };
+            let digest = md5_bytes(text.as_bytes());
+            stack.push_back(ctx.intern(&digest).into_value(ctx));
+            Ok(CallbackReturn::Return)
+        }),
+    );
+    md5.set_field(
+        ctx,
+        "HEX",
+        Callback::from_fn(&ctx, |ctx, _, mut stack| {
+            let args: Vec<Value> = stack.drain(..).collect();
+            let Value::String(text) = args.first().copied().unwrap_or(Value::Nil) else {
+                return Err("bad argument #1 to 'HEX' (string expected)"
+                    .into_value(ctx)
+                    .into());
+            };
+            let digest = md5_bytes(text.as_bytes());
+            let mut hex = String::with_capacity(32);
+            for byte in digest {
+                hex.push_str(&format!("{byte:02X}"));
+            }
+            stack.push_back(ctx.intern(hex.as_bytes()).into_value(ctx));
+            Ok(CallbackReturn::Return)
+        }),
+    );
+    ctx.set_global("md5", md5);
 
     let math: Table = ctx
         .globals()
@@ -67,8 +165,24 @@ pub(crate) fn install<'gc>(ctx: Context<'gc>, start: Instant, reads_in: Reads, r
             Ok(CallbackReturn::Return)
         }),
     );
+    // LuaTeX also keeps the 5.1 `math.atan2(y, x)`, which pgf's graph
+    // drawing calls when it pads a node path and orients edge labels.
+    math.set_field(
+        ctx,
+        "atan2",
+        Callback::from_fn(&ctx, |ctx, _, mut stack| {
+            let (y, x) = stack.consume::<(f64, f64)>(ctx)?;
+            stack.replace(ctx, y.atan2(x));
+            Ok(CallbackReturn::Return)
+        }),
+    );
 
-    let load = Callback::from_fn(&ctx, |ctx, _, mut stack| load_chunk(ctx, &mut stack));
+    let load = {
+        let cache = Rc::clone(&cache);
+        Callback::from_fn(&ctx, move |ctx, _, mut stack| {
+            load_chunk(ctx, &mut stack, &cache)
+        })
+    };
     ctx.set_global("load", load);
     // LuaTeX answers to the 5.1 name as well.
     ctx.set_global("loadstring", load);
@@ -83,6 +197,7 @@ pub(crate) fn install<'gc>(ctx: Context<'gc>, start: Instant, reads_in: Reads, r
 fn load_chunk<'gc>(
     ctx: Context<'gc>,
     stack: &mut piccolo::Stack<'gc, '_>,
+    cache: &Rc<RefCell<ChunkCache>>,
 ) -> Result<CallbackReturn<'gc>, Error<'gc>> {
     let args: Vec<Value> = stack.drain(..).collect();
     let (source, name, mode, env) = (
@@ -125,8 +240,11 @@ fn load_chunk<'gc>(
     };
     let name = name.unwrap_or_else(|| b"=(load)".to_vec());
     let name = core::str::from_utf8(&name).unwrap_or("=(load)").to_string();
-    let env = env.unwrap_or_else(|| ctx.globals());
-    match Closure::load_with_env(ctx, Some(name.as_str()), &chunk, env) {
+    let compiled = match env {
+        Some(env) => Closure::load_with_env(ctx, Some(name.as_str()), &chunk, env),
+        None => load_cached(ctx, cache, &name, &chunk),
+    };
+    match compiled {
         Ok(closure) => {
             stack.push_back(closure.into_value(ctx));
         }
@@ -213,7 +331,13 @@ fn os_library<'gc>(ctx: Context<'gc>, start: Instant, reads_in: Reads, reads_out
     os.set_field(
         ctx,
         "date",
-        Callback::from_fn(&ctx, |ctx, _, mut stack| date(ctx, &mut stack)),
+        {
+            let date_in = Rc::clone(&reads_in);
+            let date_out = Rc::clone(&reads_out);
+            Callback::from_fn(&ctx, move |ctx, _, mut stack| {
+                date(ctx, &mut stack, &date_in, &date_out)
+            })
+        },
     );
     os.set_field(
         ctx,
@@ -238,7 +362,110 @@ fn os_library<'gc>(ctx: Context<'gc>, start: Instant, reads_in: Reads, reads_out
             })
         },
     );
+    let gettimeofday_in = Rc::clone(&reads_in);
+    let gettimeofday_out = Rc::clone(&reads_out);
+    os.set_field(
+        ctx,
+        "gettimeofday",
+        Callback::from_fn(&ctx, move |ctx, _, mut stack| {
+            let _: Vec<Value> = stack.drain(..).collect();
+            let seconds = match recorded(&gettimeofday_in, "os.gettimeofday") {
+                Some(value) => value.and_then(|text| text.parse().ok()).unwrap_or(0.0),
+                None => start.elapsed().as_secs_f64(),
+            };
+            record(
+                &gettimeofday_out,
+                "os.gettimeofday".to_string(),
+                Some(seconds.to_string()),
+            );
+            stack.replace(ctx, seconds);
+            Ok(CallbackReturn::Return)
+        }),
+    );
+    os.set_field(
+        ctx,
+        "execute",
+        Callback::from_fn(&ctx, |ctx, _, mut stack| {
+            let args: Vec<Value> = stack.drain(..).collect();
+            if args.is_empty() {
+                stack.push_back(Value::Boolean(false));
+            } else {
+                stack.push_back(Value::Nil);
+                stack.push_back(
+                    ctx.intern(b"shell escape is disabled")
+                        .into_value(ctx),
+                );
+            }
+            Ok(CallbackReturn::Return)
+        }),
+    );
+    let os_type = if cfg!(windows) { "windows" } else { "unix" };
+    os.set_field(ctx, "type", os_type);
     os
+}
+
+fn md5_bytes(input: &[u8]) -> [u8; 16] {
+    const S: [u32; 64] = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+        5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+        4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+        6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    let mut message = input.to_vec();
+    let bit_length = (input.len() as u64).wrapping_mul(8);
+    message.push(0x80);
+    while message.len() % 64 != 56 {
+        message.push(0);
+    }
+    message.extend_from_slice(&bit_length.to_le_bytes());
+    let mut a0 = 0x6745_2301u32;
+    let mut b0 = 0xefcd_ab89u32;
+    let mut c0 = 0x98ba_dcfeu32;
+    let mut d0 = 0x1032_5476u32;
+    for chunk in message.chunks(64) {
+        let mut words = [0u32; 16];
+        for (index, word) in words.iter_mut().enumerate() {
+            let at = index * 4;
+            *word = u32::from_le_bytes([
+                chunk[at],
+                chunk[at + 1],
+                chunk[at + 2],
+                chunk[at + 3],
+            ]);
+        }
+        let mut a = a0;
+        let mut b = b0;
+        let mut c = c0;
+        let mut d = d0;
+        for (i, &shift) in S.iter().enumerate() {
+            let (f, g) = match i {
+                0..=15 => ((b & c) | (!b & d), i),
+                16..=31 => ((d & b) | (!d & c), (5 * i + 1) % 16),
+                32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | !d), (7 * i) % 16),
+            };
+            let k = ((i as f64 + 1.0).sin().abs() * 4_294_967_296.0) as u32;
+            let next = b.wrapping_add(
+                a.wrapping_add(f)
+                    .wrapping_add(k)
+                    .wrapping_add(words[g])
+                    .rotate_left(shift),
+            );
+            a = d;
+            d = c;
+            c = b;
+            b = next;
+        }
+        a0 = a0.wrapping_add(a);
+        b0 = b0.wrapping_add(b);
+        c0 = c0.wrapping_add(c);
+        d0 = d0.wrapping_add(d);
+    }
+    let mut out = [0u8; 16];
+    for (index, word) in [a0, b0, c0, d0].into_iter().enumerate() {
+        out[index * 4..index * 4 + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    out
 }
 
 fn field<'gc>(table: &Table<'gc>, ctx: Context<'gc>, name: &'static str) -> Option<i64> {
@@ -250,6 +477,8 @@ fn field<'gc>(table: &Table<'gc>, ctx: Context<'gc>, name: &'static str) -> Opti
 fn date<'gc>(
     ctx: Context<'gc>,
     stack: &mut piccolo::Stack<'gc, '_>,
+    reads_in: &Reads,
+    reads_out: &Reads,
 ) -> Result<CallbackReturn<'gc>, Error<'gc>> {
     let args: Vec<Value> = stack.drain(..).collect();
     let format: Vec<u8> = match args.first() {
@@ -269,9 +498,18 @@ fn date<'gc>(
     let seconds = match args.get(1) {
         Some(Value::Integer(seconds)) => *seconds,
         Some(Value::Number(number)) => *number as i64,
-        Some(Value::Nil) | None => SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |elapsed| elapsed.as_secs() as i64),
+        Some(Value::Nil) | None => {
+            // No explicit timestamp reads the machine clock: record it like
+            // `os.time` so a replay produces the same date.
+            let seconds = match recorded(reads_in, "os.date") {
+                Some(value) => value.and_then(|text| text.parse().ok()).unwrap_or(0),
+                None => SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |elapsed| elapsed.as_secs() as i64),
+            };
+            record(reads_out, "os.date".to_string(), Some(seconds.to_string()));
+            seconds
+        }
         Some(_) => {
             return Err("bad argument #2 to 'date' (number expected)"
                 .into_value(ctx)
@@ -422,6 +660,8 @@ fn format_date(format: &[u8], parts: &DateParts) -> Result<Vec<u8>, String> {
             b'A' => WEEKDAYS[parts.weekday as usize].to_string(),
             b'b' | b'h' => MONTHS[parts.month as usize - 1][..3].to_string(),
             b'B' => MONTHS[parts.month as usize - 1].to_string(),
+            b'z' => "+0000".to_string(),
+            b'Z' => "UTC".to_string(),
             b'c' => format!(
                 "{} {} {:2} {:02}:{:02}:{:02} {:04}",
                 &WEEKDAYS[parts.weekday as usize][..3],

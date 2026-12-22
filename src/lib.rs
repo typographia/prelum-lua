@@ -134,7 +134,28 @@ pub const fn available() -> bool {
 }
 
 #[cfg(feature = "lua")]
+mod callback;
+
+#[cfg(feature = "lua")]
 mod format;
+
+#[cfg(feature = "lua")]
+pub mod host;
+
+#[cfg(feature = "lua")]
+mod luatex_data;
+
+#[cfg(feature = "lua")]
+mod node;
+
+#[cfg(feature = "lua")]
+mod pdf;
+
+#[cfg(feature = "lua")]
+mod texlib;
+
+#[cfg(feature = "lua")]
+mod tokens;
 
 #[cfg(feature = "lua")]
 mod native;
@@ -143,10 +164,33 @@ mod native;
 mod pattern;
 
 #[cfg(feature = "lua")]
+mod roots;
+
+#[cfg(feature = "lua")]
 mod stdlib;
 
 #[cfg(not(feature = "lua"))]
 mod stub;
+
+/// The numeric LuaTeX command id for a command name, if it exists.
+///
+/// `token.command_id` in Lua walks the same table; hosts that build
+/// [`TokenData`] for `token.create` need the same mapping.
+#[cfg(feature = "lua")]
+#[must_use]
+pub fn token_command_id(name: &str) -> Option<i32> {
+    crate::luatex_data::COMMAND_NAMES
+        .iter()
+        .position(|candidate| *candidate == name)
+        .map(|index| index as i32)
+}
+
+#[cfg(feature = "lua")]
+pub use host::{
+    CallbackState, CallbackValue, GlueSpec, Host, NodeFieldValue, NodePackSpec, NodeSnapshot,
+    NoHost, PdfValue, TexKind, TexRegister, TexValue, TokenData, TokenScanRequest,
+    TokenScanValue,
+};
 
 #[cfg(feature = "lua")]
 pub use native::Lua;

@@ -306,9 +306,43 @@ fn load_compiles_a_string_chunk() {
 
 #[cfg(feature = "lua")]
 #[test]
+fn package_config_and_lua_iterators_keep_their_lua_contracts() {
+    assert_eq!(run(r#"tex.sprint(package.config:sub(1, 1))"#), b"/");
+    let output = run(
+        r#"
+local name = "pgf.gd.trees"
+local sep = package.config:sub(1, 1)
+tex.sprint((name:gsub("%.", sep)))
+"#,
+    );
+    assert_eq!(output, b"pgf/gd/trees");
+
+    let output = run(
+        r##"
+local it, state, control = ipairs({10})
+local pit, pstate, pcontrol = pairs({a = 1})
+tex.sprint(
+  select("#", ipairs({})), "|", type(it), "|", type(state), "|", control, "|",
+  select("#", pairs({})), "|", type(pit), "|", type(pstate), "|", tostring(pcontrol)
+)
+"##,
+    );
+    assert_eq!(
+        output,
+        b"3|function|table|0|3|function|table|nil"
+    );
+}
+
+#[cfg(feature = "lua")]
+#[test]
 fn lua_tex_surface_is_there() {
     // LuaTeX keeps the 5.1 `math.pow`, and the pgf spring layouts call it.
     assert_eq!(run(r#"tex.sprint(math.pow(2, 10))"#), b"1024");
+    // It also keeps `math.atan2(y, x)`, which pgf's graph drawing calls.
+    assert_eq!(
+        run(r#"tex.sprint(math.atan2(1, 1) == math.pi / 4, "|", math.atan2(0, -1) == math.pi)"#),
+        b"true|true"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -533,7 +567,7 @@ fn rule_success_a_file_read_goes_through_the_hosts_roots() {
     let root = std::env::temp_dir().join("prelum-lua-io-test");
     std::fs::create_dir_all(&root).expect("the test directory is creatable");
     std::fs::write(root.join("data.txt"), b"first\nsecond\n").expect("the fixture is writable");
-    let lua = Lua::with_roots(&[root.clone()]);
+    let lua = Lua::with_roots(std::slice::from_ref(&root));
 
     // A line at a time, then everything that is left.
     let output = lua
@@ -563,7 +597,7 @@ fn rule_success_a_file_read_goes_through_the_hosts_roots() {
     // `dofile` is `loadfile` and a call; `load` refuses a reader function and
     // a bytecode-only mode instead of pretending.
     std::fs::write(root.join("side.lua"), b"SIDE_EFFECT = 7\n").expect("the fixture is writable");
-    let lua = Lua::with_roots(&[root.clone()]);
+    let lua = Lua::with_roots(std::slice::from_ref(&root));
     let output = lua
         .run(r#"dofile("side.lua") tex.sprint(SIDE_EFFECT)"#)
         .expect("the chunk runs");
@@ -577,7 +611,7 @@ fn rule_success_a_file_read_goes_through_the_hosts_roots() {
     // `loadfile` obeys the same rule: a chunk inside the roots compiles, a
     // name outside them is not found at all.
     std::fs::write(root.join("probe.lua"), b"return 1\n").expect("the fixture is writable");
-    let lua = Lua::with_roots(&[root.clone()]);
+    let lua = Lua::with_roots(std::slice::from_ref(&root));
     let output = lua
         .run(r#"tex.sprint(loadfile("probe.lua") ~= nil)"#)
         .expect("the chunk runs");
@@ -647,7 +681,7 @@ fn run_with(lua: &Lua, code: &str) -> Vec<u8> {
 fn rule_success_a_machine_read_is_recorded_and_replayed() {
     use prelum_lua::Input;
     // A fresh run reads the machine and says what it read.
-    let mut lua = Lua::new();
+    let lua = Lua::new();
     let output = lua
         .run(r#"local c = os.clock() tex.sprint(c >= 0)"#)
         .expect("the chunk runs");
@@ -686,10 +720,74 @@ fn rule_success_a_machine_read_is_recorded_and_replayed() {
 
 #[cfg(feature = "lua")]
 #[test]
+fn repeated_machine_reads_replay_in_order() {
+    use prelum_lua::Input;
+    let mut replay = Lua::new();
+    replay.prime(&Input {
+        toks: Vec::new(),
+        reads: vec![
+            ("os.clock".to_string(), Some("0.5".to_string())),
+            ("os.clock".to_string(), Some("1.5".to_string())),
+        ],
+    });
+    let output = replay
+        .run(r#"tex.sprint(os.clock(), " ", os.clock())"#)
+        .expect("the chunk runs");
+    assert_eq!(text(&output), b"0.5 1.5");
+    assert_eq!(output.reads.len(), 2);
+    assert_eq!(output.reads[0].1.as_deref(), Some("0.5"));
+    assert_eq!(output.reads[1].1.as_deref(), Some("1.5"));
+
+    let mut replay = Lua::new();
+    replay.prime(&Input {
+        toks: Vec::new(),
+        reads: vec![
+            ("os.time".to_string(), Some("100".to_string())),
+            ("os.time".to_string(), Some("200".to_string())),
+        ],
+    });
+    let output = replay
+        .run(r#"tex.sprint(os.time(), " ", os.time())"#)
+        .expect("the chunk runs");
+    assert_eq!(text(&output), b"100 200");
+}
+
+#[cfg(feature = "lua")]
+#[test]
+fn os_date_without_timestamp_is_recorded_and_replayed() {
+    use prelum_lua::Input;
+    let lua = Lua::new();
+    let explicit = lua
+        .run(r#"tex.sprint(os.date("!%Y", 0))"#)
+        .expect("explicit date runs");
+    assert_eq!(text(&explicit), b"1970");
+    assert!(explicit.reads.is_empty(), "an explicit timestamp reads nothing");
+
+    let fresh = lua
+        .run(r#"tex.sprint(os.date("!%Y"))"#)
+        .expect("default date runs");
+    assert_eq!(fresh.reads.len(), 1);
+    assert_eq!(fresh.reads[0].0, "os.date");
+    assert!(fresh.reads[0].1.is_some());
+    assert_eq!(text(&fresh).len(), 4, "a four-digit year");
+
+    let mut replay = Lua::new();
+    replay.prime(&Input {
+        toks: Vec::new(),
+        reads: vec![("os.date".to_string(), Some("0".to_string()))],
+    });
+    let replayed = replay
+        .run(r#"tex.sprint(os.date("!%Y"))"#)
+        .expect("replayed date runs");
+    assert_eq!(text(&replayed), b"1970");
+}
+
+#[cfg(feature = "lua")]
+#[test]
 fn a_recorded_getenv_is_replayed_by_name() {
     use prelum_lua::Input;
     std::env::set_var("PRELUML_RECORD_TEST", "live");
-    let mut lua = Lua::new();
+    let lua = Lua::new();
     let output = lua
         .run(r#"tex.sprint(os.getenv("PRELUML_RECORD_TEST"))"#)
         .expect("the chunk runs");
@@ -715,4 +813,246 @@ fn a_recorded_getenv_is_replayed_by_name() {
         .expect("the chunk runs");
     assert_eq!(text(&output), b"recorded");
     std::env::remove_var("PRELUML_RECORD_TEST");
+}
+// ---------------------------------------------------------------------------
+// PERF-11: lazy roots and the bounded chunk cache.
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "lua")]
+struct Scratch {
+    dir: std::path::PathBuf,
+}
+
+#[cfg(feature = "lua")]
+impl Scratch {
+    fn new(name: &str) -> Scratch {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "prelum-lua-{name}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("the test directory is creatable");
+        Scratch { dir }
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.dir
+    }
+
+    fn join(&self, name: &str) -> std::path::PathBuf {
+        self.dir.join(name)
+    }
+
+    fn write(&self, name: &str, bytes: impl AsRef<[u8]>) {
+        let path = self.join(name);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("the fixture directory is creatable");
+        }
+        std::fs::write(path, bytes).expect("the fixture is writable");
+    }
+}
+
+#[cfg(feature = "lua")]
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[cfg(feature = "lua")]
+#[test]
+fn lazy_lookup_prefers_earlier_roots_and_exact_paths() {
+    let first = Scratch::new("lazy-first");
+    let second = Scratch::new("lazy-second");
+    first.write("same.txt", b"first");
+    second.write("same.txt", b"second");
+    second.write("only.txt", b"only");
+    first.write("lua/mod.lua", b"return 'alias-first'");
+    second.write("mod.lua", b"return 'exact-second'");
+    first.write("pick.lua", b"return 'exact'");
+    first.write("lua/pick.lua", b"return 'alias'");
+
+    let lua = Lua::with_roots(&[first.path().to_path_buf(), second.path().to_path_buf()]);
+    let output = lua
+        .run(
+            r#"
+local a, b, c = io.open("same.txt", "r"), io.open("only.txt", "r"), io.open("missing.txt", "r")
+tex.sprint(a:read("*a"), "|", b:read("*a"), "|", tostring(c == nil))
+a:close()
+b:close()
+"#,
+        )
+        .expect("the chunk runs");
+    assert_eq!(text(&output), b"first|only|true");
+
+    let output = lua
+        .run(r#"tex.sprint(require("mod"), "|", require("pick"))"#)
+        .expect("the chunk runs");
+    assert_eq!(text(&output), b"alias-first|exact");
+}
+
+#[cfg(feature = "lua")]
+#[test]
+fn require_resolves_submodules_aliases_and_reports_missing() {
+    let root = Scratch::new("require");
+    root.write(
+        "a/b.lua",
+        b"COUNT = (COUNT or 0) + 1 return 'dot-' .. COUNT",
+    );
+    root.write("c/d/init.lua", b"return 'init'");
+    root.write(
+        "graphdrawing/lua/pgf/gd/demo.lua",
+        b"return 'tail'",
+    );
+    let lua = Lua::with_roots(&[root.path().to_path_buf()]);
+
+    let output = lua
+        .run(
+            r#"
+local first = require("a.b")
+local again = require("a.b")
+tex.sprint(first, "|", again, "|", require("c.d"), "|", require("pgf.gd.demo"))
+"#,
+        )
+        .expect("the chunk runs");
+    assert_eq!(text(&output), b"dot-1|dot-1|init|tail");
+
+    let output = lua
+        .run(
+            r#"local p = kpse.find_file("a/b") local m = kpse.find_file("pgf/gd/demo") tex.sprint(tostring(p ~= nil), "|", tostring(p:find("a/b.lua", 1, true) ~= nil), "|", tostring(m ~= nil), "|", tostring(m:find("pgf/gd/demo.lua", 1, true) ~= nil), "|", tostring(kpse.find_file("no/such") == nil), "|", loadfile("pgf/gd/demo.lua")())"#,
+        )
+        .expect("the chunk runs");
+    assert_eq!(text(&output), b"true|true|true|true|true|tail");
+
+    let error = lua
+        .run(r#"require("no.such.module")"#)
+        .expect_err("a missing module raises")
+        .to_string();
+    assert!(error.contains("module 'no.such.module' not found:"), "{error}");
+    assert!(
+        error.contains("no field package.preload['no.such.module']"),
+        "{error}"
+    );
+    assert!(
+        error.contains("no module 'no.such.module' in the TeX trees"),
+        "{error}"
+    );
+}
+
+#[cfg(feature = "lua")]
+#[test]
+fn sandbox_rejects_parent_absolute_dot_and_backslash_names() {
+    let root = Scratch::new("sandbox-root");
+    root.write("ok.txt", b"ok");
+    root.write("mod.lua", b"return 1");
+    let outside = Scratch::new("sandbox-outside");
+    outside.write("secret.txt", b"secret");
+    outside.write("secret.lua", b"return 'secret'");
+
+    let outside_txt = outside.join("secret.txt");
+    let outside_lua = outside.join("secret.lua");
+    let root_txt = root.join("ok.txt");
+    let lua = Lua::with_roots(&[root.path().to_path_buf()]);
+    let script = format!(
+        r#"
+tex.sprint(tostring(io.open("../secret.txt") == nil), "|")
+tex.sprint(tostring(io.open("a\\b.txt") == nil), "|")
+tex.sprint(tostring(io.open({outside_txt:?}) == nil), "|")
+tex.sprint(tostring(io.open({root_txt:?}) == nil), "|")
+tex.sprint(tostring(io.open("./ok.txt") == nil), "|")
+local f, why = loadfile("../secret.lua")
+tex.sprint(tostring(f == nil), ":", tostring(why:find("No such file") ~= nil), "|")
+local g, why2 = loadfile({outside_lua:?})
+tex.sprint(tostring(g == nil), ":", tostring(why2:find("No such file") ~= nil), "|")
+tex.sprint(tostring(kpse.find_file("../mod") == nil), "|")
+tex.sprint(tostring(kpse.find_file({outside_lua:?}) == nil), "|")
+tex.sprint(tostring(pcall(require, "../secret")), "|")
+tex.sprint(tostring(pcall(require, {outside_lua:?})), "|")
+tex.sprint(tostring(pcall(dofile, "../secret.lua")))
+"#,
+        outside_txt = outside_txt.to_string_lossy(),
+        outside_lua = outside_lua.to_string_lossy(),
+        root_txt = root_txt.to_string_lossy(),
+    );
+    let output = lua.run(&script).expect("the chunk runs");
+    assert_eq!(
+        text(&output),
+        b"true|true|true|true|true|true:true|true:true|true|true|false|false|false"
+    );
+}
+
+#[cfg(feature = "lua")]
+#[test]
+fn chunk_cache_reuses_runs_and_respects_changes_and_limits() {
+    let lua = Lua::new();
+    let code = "n = (n or 0) + 1 tex.sprint(n)";
+    assert_eq!(text(&lua.run(code).expect("the chunk runs")), b"1");
+    assert_eq!(text(&lua.run(code).expect("the chunk runs")), b"2");
+    assert_eq!(lua.cached_chunks(), 1);
+
+    let root = Scratch::new("chunk-file");
+    root.write("mod.lua", b"return 'one'\n");
+    let file_lua = Lua::with_roots(&[root.path().to_path_buf()]);
+    let load = r#"tex.sprint(loadfile("mod.lua")())"#;
+    assert_eq!(
+        text(&file_lua.run(load).expect("the chunk runs")),
+        b"one"
+    );
+    assert_eq!(
+        text(&file_lua.run(load).expect("the chunk runs")),
+        b"one"
+    );
+    root.write("mod.lua", b"return 'two'\n");
+    assert_eq!(
+        text(&file_lua.run(load).expect("the chunk runs")),
+        b"two"
+    );
+
+    // `load` with an explicit environment must not reuse a closure bound to
+    // another environment; default-environment loads still see globals.
+    let env = lua
+        .run(
+            r#"
+local a = load("return value", "=chunk", "t", { value = 5 })
+local b = load("return value", "=chunk", "t", { value = 9 })
+tex.sprint(a(), ",", b())
+"#,
+        )
+        .expect("the chunk runs");
+    assert_eq!(text(&env), b"5,9");
+    let shared = r#"g = (g or 0) + 1 local c = load("return g - (g - g)", "=shared", "t") tex.sprint(c())"#;
+    assert_eq!(
+        text(&lua.run(shared).expect("the chunk runs")),
+        b"1"
+    );
+    let shared_bump = r#"g = g + 1 local c = load("return g", "=shared", "t") tex.sprint(c())"#;
+    assert_eq!(
+        text(&lua.run(shared_bump).expect("the chunk runs")),
+        b"2"
+    );
+
+    for index in 0..200 {
+        let chunk = format!("value = {index} tex.sprint(value)");
+        let output = lua.run(&chunk).expect("the chunk runs");
+        assert_eq!(text(&output), index.to_string().as_bytes());
+    }
+    assert!(
+        lua.cached_chunks() <= 64,
+        "the chunk cache stays bounded: {}",
+        lua.cached_chunks()
+    );
+    assert!(
+        lua.total_memory() > 0,
+        "the interpreter reports its arena memory"
+    );
+    let after = lua.run("tex.sprint(value)").expect("the chunk runs");
+    assert_eq!(text(&after), b"199");
+
+    // A chunk that mutates `_ENV` is not reused from the cache with the
+    // mutated upvalue; a fresh compiled closure sees the real globals.
+    let env = r#"local t = tex _ENV = {} t.sprint("ok")"#;
+    assert_eq!(text(&lua.run(env).expect("the chunk runs")), b"ok");
+    assert_eq!(text(&lua.run(env).expect("the chunk runs")), b"ok");
 }

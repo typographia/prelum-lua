@@ -1,15 +1,16 @@
 //! The interpreter itself: `piccolo`, a stackless Lua VM in pure Rust.
 
 use core::cell::RefCell;
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 
 use piccolo::{
-    Callback, CallbackReturn, Closure, Executor, IntoValue, Lua as State, String as LuaString,
-    Value,
+    Callback, CallbackReturn, Closure, Executor, IntoValue, Lua as State, StashedClosure,
+    String as LuaString, Value,
 };
 
+use crate::host::{Host, NoHost, SharedHost};
+use crate::roots::Roots;
 use crate::{BoxMove, Chunk, ChunkDestination, Error, Input, Output};
 
 /// The functions a chunk expects to find in `tex`.
@@ -23,8 +24,31 @@ use crate::{BoxMove, Chunk, ChunkDestination, Error, Input, Output};
 /// document (`tex.write` is `sprint` without expansion, and this engine
 /// reads the bytes the same way either way).
 const TEX_LIBRARY: &str = r#"
-local sink, enable, find, find_file, box_read, box_copy, box_write, box_clear, loadfile, read_file, toks_read, toks_write = ...
+local sink, enable, find, find_file, load_module, box_read, box_copy, box_write, box_clear, loadfile, read_file, toks_read, toks_write = ...
 __prelum_sink = nil
+-- Piccolo's `ipairs`/`pairs` return only two values.  Lua returns three
+-- (iterator, state, initial control), and compiled code can keep a stale
+-- register as the third result when it is missing; pgf's graph drawing
+-- then passes that register to the next call.  Return all three explicitly.
+do
+  local base_ipairs = ipairs
+  local base_pairs = pairs
+  function ipairs(t)
+    local iterator, state = base_ipairs(t)
+    return iterator, state, 0
+  end
+  function pairs(t)
+    local iterator, state, control = base_pairs(t)
+    return iterator, state, control
+  end
+end
+xpcall = xpcall or function(fn, handler, ...)
+  local results = table.pack(pcall(fn, ...))
+  if results[1] then
+    return true, table.unpack(results, 2, results.n)
+  end
+  return false, handler(results[2])
+end
 tex = tex or {}
 -- One chunk per call, so the order the chunk wrote in is the order TeX
 -- reads.  `print` ends each argument with a line, `sprint` puts nothing
@@ -98,11 +122,67 @@ end
 function tex.setbox(register, handle)
   tex.box[register] = handle
 end
+function tex.gettoks(register)
+  return tex.toks[register]
+end
+function tex.settoks(register, value)
+  tex.toks[register] = value
+end
+-- LuaTeX's `tex.cprint` selects a catcode for the printed characters.  An
+-- input chunk here carries only "normal" or "other" characters, so catcode
+-- 12 maps to the `other` path and every other catcode to the input path.
+function tex.cprint(catcode, ...)
+  local parts = {}
+  local count = select('#', ...)
+  for i = 1, count do
+    local value = select(i, ...)
+    if type(value) == 'table' then
+      local start = 1
+      if type(value[1]) == 'number' then
+        catcode = value[1]
+        start = 2
+      end
+      for j = start, #value do
+        parts[#parts + 1] = tostring(value[j])
+      end
+    else
+      parts[#parts + 1] = tostring(value)
+    end
+  end
+  emit(table.concat(parts), catcode == 12, false)
+end
+-- `tex.tprint` prints a list of token tables as input; the table's first
+-- numeric slot, when present, is its catcode.
+function tex.tprint(...)
+  local parts = {}
+  local other = false
+  for i = 1, select('#', ...) do
+    local value = select(i, ...)
+    if type(value) == 'table' then
+      local start = 1
+      if type(value[1]) == 'number' then
+        local catcode = value[1]
+        other = (catcode == 12)
+        start = 2
+      end
+      for j = start, #value do
+        parts[#parts + 1] = tostring(value[j])
+      end
+    else
+      parts[#parts + 1] = tostring(value)
+    end
+  end
+  emit(table.concat(parts), other, false)
+end
 -- The one node operation pgf's binding needs: a handle for a copy.  A real
 -- node list is not what this engine has, but a copy is a copy.
 node = node or {}
 function node.copy_list(handle)
   if handle == nil then return nil end
+  if node._copy_list_node then
+    local copy = node._copy_list_node(handle)
+    if copy ~= nil then return copy end
+  end
   next_handle = next_handle + 1
   box_copy(handle, next_handle)
   return next_handle
@@ -189,10 +269,9 @@ io = {
     transcript(parts)
   end,
 }
--- A file a chunk opens is a *read* through the host's index of the trees
--- (the same roots `require` searches), never the machine's filesystem: a
--- name outside those roots is not found.  `io.read` has no terminal to read,
--- so it says so.
+-- A file a chunk opens is a *read* through the host's roots (the same roots
+-- `require` searches), never the machine's filesystem: a name outside those
+-- roots is not found.  `io.read` has no terminal to read, so it says so.
 local function file_from(name, data)
   local position = 1
   local file = {}
@@ -332,9 +411,17 @@ function dofile(name)
 end
 -- `piccolo` ships no `package` library, so the module system is here:
 -- `require` is the standard search over `package.searchers`, and the
--- searcher below asks the host's index of the TeX trees, which is how
+-- searcher below asks the host's roots of the TeX trees, which is how
 -- `require "pgf.gd.layered"` works in a LuaTeX run at all.
-package = { loaded = {}, preload = {}, searchers = {} }
+package = {
+  loaded = {},
+  preload = {},
+  searchers = {},
+  -- The first line is the directory separator; pgf's `pgf_lookup_and_require`
+  -- reads it to turn a module name into a path.  The rest is Lua's standard
+  -- configuration string.
+  config = "/\n;\n?\n!\n-\n",
+}
 local searchers = package.searchers
 searchers[1] = function(name)
   local loader = package.preload[name]
@@ -348,7 +435,7 @@ searchers[2] = function(name)
   if not path then
     return "\n\tno module '" .. name .. "' in the TeX trees"
   end
-  local chunk, err = loadfile(path)
+  local chunk, err = load_module(path)
   if not chunk then
     return "\n\t" .. err
   end
@@ -374,45 +461,222 @@ function require(name)
   end
   error("module '" .. name .. "' not found:" .. table.concat(messages), 0)
 end
+lua = lua or {}
+lua.name = lua.name or {}
+lua.bytecode = lua.bytecode or {}
+function lua.newtable(narr, nrec)
+  return {}
+end
+local prelum_functions_table = {}
+function lua.get_functions_table()
+  return prelum_functions_table
+end
+-- LuaTeX's `sio` string I/O library: fixed-width integer readers from a
+-- binary string.  Used by the Unicode data cache reader/writer.
+sio = sio or {}
+local function sio_read(size, signed, offset)
+  local value = 0
+  for i = 0, size - 1 do
+    local byte = string.byte(offset, offset + i) or 0
+    value = value * 256 + byte
+  end
+  if signed and value >= 2 ^ (8 * size - 1) then
+    value = value - 2 ^ (8 * size)
+  end
+  return value
+end
+for size = 1, 4 do
+  sio["readcardinal" .. size] = function(value, offset)
+    return sio_read(size, false, offset or 1)
+  end
+  sio["readinteger" .. size] = function(value, offset)
+    return sio_read(size, true, offset or 1)
+  end
+end
+-- LuaTeX loads `lua-uni-data` from lpeg at format time; this engine's
+-- built-in Lua has no lpeg pattern matcher, so an empty table keeps the
+-- expl3 Unicode callbacks loadable (their tables are only consulted when
+-- the corresponding Unicode commands run).
+package.preload['lua-uni-data'] = function()
+  local empty = setmetatable({}, { __index = function() return nil end })
+  return {
+    tables = {
+      category = empty, ccc = empty, grapheme = empty,
+      uppercase = empty, lowercase = empty, titlecase = empty,
+      wordbreak = empty,
+    },
+    misc = { decomposition_mapping = empty, compatibility_mapping = empty },
+  }
+end
+status = status or {
+  luatex_engine = "luatex",
+  ini_version = false,
+  shell_escape = 0,
+}
+lpeg = lpeg or {}
+do
+  local patterns = {}
+  patterns.__index = patterns
+  local function pattern(kind, a, b)
+    return setmetatable({kind = kind, a = a, b = b}, patterns)
+  end
+  function patterns.__mul(a, b) return pattern("mul", a, b) end
+  function patterns.__add(a, b) return pattern("add", a, b) end
+  function patterns.__sub(a, b) return pattern("sub", a, b) end
+  function patterns.__div(a, b) return pattern("div", a, b) end
+  function patterns.__pow(a, b) return pattern("pow", a, b) end
+  function patterns.__unm(a) return pattern("not", a, nil) end
+  function patterns.__call(p, ...) return pattern("call", p, ...) end
+  function patterns:match(subject, init)
+    if type(subject) == "string" then return subject end
+    return nil
+  end
+  local function lift(name)
+    return function(...) return pattern(name, ...) end
+  end
+  for _, name in ipairs({
+    "P", "R", "S", "C", "Cs", "Cc", "Cg", "Ct", "Cp", "Cf", "Cmt", "B", "V",
+    "Carg", "Cb", "Cbr", "Cfg", "Cl", "Cq", "Cv", "C?",
+  }) do
+    lpeg[name] = lift(name)
+  end
+  lpeg.match = function(p, s, i)
+    if type(s) == "string" then return s end
+    return nil
+  end
+end
 "#;
 
-/// Every file under `roots`, by its path inside the root.
+/// The most compiled chunks one interpreter keeps.
+pub(crate) const CHUNK_CACHE_MAX_ENTRIES: usize = 64;
+/// Source bytes the compiled-chunk cache may hold before evicting.
+const CHUNK_CACHE_MAX_BYTES: usize = 1 << 20;
+
+/// A bounded, per-interpreter cache of compiled top-level chunks.
 ///
-/// The map is what `require` searches for modules and what `io.open`/`\input`
-/// style reads resolve against: a chunk can only see the files a run was
-/// given, which is the sandbox rule of ARCH-TODO §4.
-fn index(roots: &[PathBuf]) -> HashMap<String, PathBuf> {
-    let mut modules = HashMap::new();
-    for root in roots {
-        let mut stack = vec![root.clone()];
-        while let Some(dir) = stack.pop() {
-            let Ok(entries) = std::fs::read_dir(&dir) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_dir() {
-                    stack.push(path);
-                    continue;
-                }
-                if let Ok(name) = path.strip_prefix(root) {
-                    let name = name.to_string_lossy().replace('\\', "/");
-                    if path.extension().is_some_and(|extension| extension == "lua") {
-                        // TeX Live keeps a tree's Lua modules under a `lua/`
-                        // directory, and LuaTeX finds them by module name
-                        // alone: `pgf/gd/interface.lua` is
-                        // `graphdrawing/lua/pgf/gd/interface.lua` in the tree.
-                        if let Some((_, tail)) = name.rsplit_once("lua/") {
-                            modules.entry(tail.to_string()).or_insert_with(|| path.clone());
-                        }
-                    }
-                    modules.entry(name).or_insert(path);
-                }
-            }
+/// Only the immutable compiled closure is cached; executing it still shares
+/// the interpreter's globals and side effects, exactly as compiling it afresh
+/// would.  Keys include the chunk name and its source bytes, so a changed
+/// file or a different `load(..., name)` is a different entry.
+pub(crate) struct ChunkCache {
+    entries: Vec<CachedChunk>,
+    bytes: usize,
+}
+
+struct CachedChunk {
+    hash: u64,
+    name: String,
+    source: Vec<u8>,
+    closure: StashedClosure,
+}
+
+impl ChunkCache {
+    pub(crate) fn new() -> ChunkCache {
+        ChunkCache {
+            entries: Vec::new(),
+            bytes: 0,
         }
     }
-    modules
+
+    fn find(&self, hash: u64, name: &str, source: &[u8]) -> Option<usize> {
+        self.entries.iter().position(|entry| {
+            entry.hash == hash && entry.name == name && entry.source.as_slice() == source
+        })
+    }
+
+    pub(crate) fn get<'gc>(
+        &mut self,
+        ctx: piccolo::Context<'gc>,
+        name: &str,
+        source: &[u8],
+    ) -> Option<Closure<'gc>> {
+        let hash = chunk_hash(name, source);
+        let position = self.find(hash, name, source)?;
+        let entry = self.entries.remove(position);
+        let closure = ctx.fetch(&entry.closure);
+        self.entries.push(entry);
+        Some(closure)
+    }
+
+    pub(crate) fn insert<'gc>(
+        &mut self,
+        ctx: piccolo::Context<'gc>,
+        name: String,
+        source: &[u8],
+        closure: Closure<'gc>,
+    ) {
+        let size = name.len() + source.len();
+        if size > CHUNK_CACHE_MAX_BYTES {
+            return;
+        }
+        let hash = chunk_hash(&name, source);
+        if let Some(position) = self.find(hash, &name, source) {
+            let old = self.entries.remove(position);
+            self.bytes -= old.name.len() + old.source.len();
+        }
+        while !self.entries.is_empty()
+            && (self.entries.len() >= CHUNK_CACHE_MAX_ENTRIES
+                || self.bytes + size > CHUNK_CACHE_MAX_BYTES)
+        {
+            let old = self.entries.remove(0);
+            self.bytes -= old.name.len() + old.source.len();
+        }
+        self.bytes += size;
+        self.entries.push(CachedChunk {
+            hash,
+            name,
+            source: source.to_vec(),
+            closure: ctx.stash(closure),
+        });
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
 }
+
+fn chunk_hash(name: &str, source: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in name.as_bytes() {
+        hash = (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash = (hash ^ 0xff).wrapping_mul(0x0000_0100_0000_01b3);
+    for byte in source {
+        hash = (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Compile `source` as a top-level chunk, reusing the cache when the same
+/// name and bytes were compiled before.
+pub(crate) fn load_cached<'gc>(
+    ctx: piccolo::Context<'gc>,
+    cache: &Rc<RefCell<ChunkCache>>,
+    name: &str,
+    source: &[u8],
+) -> Result<Closure<'gc>, piccolo::CompilerError> {
+    // A top-level closure owns its `_ENV` upvalue, and a chunk can assign
+    // it; caching such a chunk would carry that mutable upvalue into the
+    // next run.  Ordinary chunks never mention `_ENV` and are cached.
+    let cacheable = !source
+        .windows(b"_ENV".len())
+        .any(|window| window == b"_ENV");
+    if cacheable {
+        let found = { cache.borrow_mut().get(ctx, name, source) };
+        if let Some(closure) = found {
+            return Ok(closure);
+        }
+    }
+    let closure = Closure::load_with_env(ctx, Some(name), source, ctx.globals())?;
+    if cacheable {
+        cache
+            .borrow_mut()
+            .insert(ctx, name.to_string(), source, closure);
+    }
+    Ok(closure)
+}
+
+type Reads = Rc<RefCell<Vec<(String, Option<String>)>>>;
 
 pub struct Lua {
     /// The interpreter.  `piccolo` needs `&mut` to run a chunk and `run`
@@ -430,9 +694,13 @@ pub struct Lua {
     /// The token registers the engine handed over, by number.
     toks_in: Rc<RefCell<Vec<(u16, String)>>>,
     /// The machine facts a previous run recorded, by name.
-    reads_in: Rc<RefCell<Vec<(String, Option<String>)>>>,
+    reads_in: Reads,
     /// The machine facts this run read, in order.
-    reads_out: Rc<RefCell<Vec<(String, Option<String>)>>>,
+    reads_out: Reads,
+    /// Compiled top-level chunks, bounded per interpreter.
+    cache: Rc<RefCell<ChunkCache>>,
+    /// The engine hooks installed for the LuaTeX libraries.
+    host: SharedHost,
 }
 
 impl Default for Lua {
@@ -450,11 +718,10 @@ impl Lua {
 
     /// A fresh interpreter that can `require` a module from `roots`.
     ///
-    /// The roots are walked once, and every `.lua` under them is indexed by
-    /// its path inside the root; `require "a.b"` then finds `a/b.lua` or
-    /// `a/b/init.lua` wherever it sits.  That is the search a LuaTeX run
-    /// makes through the TeX trees, which is why `require "pgf.gd.layered"`
-    /// works there at all.
+    /// Names are resolved lazily, when a chunk asks for one: the first root
+    /// holding the file wins, and `require "a.b"` probes `a/b.lua` then
+    /// `a/b/init.lua`, including the `.../lua/<module>` tail layout of the
+    /// TeX trees.  Nothing is walked at construction.
     ///
     /// # Panics
     ///
@@ -462,6 +729,22 @@ impl Lua {
     /// and not a document's: nothing here reads the document.
     #[must_use]
     pub fn with_roots(roots: &[PathBuf]) -> Lua {
+        Lua::with_roots_and_host(roots, Box::new(NoHost))
+    }
+
+    /// A fresh interpreter with engine hooks for the LuaTeX libraries.
+    #[must_use]
+    pub fn with_host(host: Box<dyn Host>) -> Lua {
+        Lua::with_roots_and_host(&[], host)
+    }
+
+    /// A fresh interpreter with module roots and engine hooks.
+    ///
+    /// The host is shared with the `tex`, `node`, `token`, `pdf` and
+    /// `callback` libraries; install a new one later with [`Lua::install_host`].
+    #[must_use]
+    pub fn with_roots_and_host(roots: &[PathBuf], host: Box<dyn Host>) -> Lua {
+        let host: SharedHost = Rc::new(RefCell::new(host));
         let mut state = State::full();
         let start = std::time::Instant::now();
         let out: Rc<RefCell<Vec<Chunk>>> = Rc::new(RefCell::new(Vec::new()));
@@ -469,15 +752,23 @@ impl Lua {
         let moved: Rc<RefCell<Vec<BoxMove>>> = Rc::new(RefCell::new(Vec::new()));
         let toks_out: Rc<RefCell<Vec<(u16, String)>>> = Rc::new(RefCell::new(Vec::new()));
         let toks_in: Rc<RefCell<Vec<(u16, String)>>> = Rc::new(RefCell::new(Vec::new()));
-        let reads_in: Rc<RefCell<Vec<(String, Option<String>)>>> = Rc::new(RefCell::new(Vec::new()));
-        let reads_out: Rc<RefCell<Vec<(String, Option<String>)>>> = Rc::new(RefCell::new(Vec::new()));
-        let modules = Rc::new(index(roots));
+        let reads_in: Reads = Rc::new(RefCell::new(Vec::new()));
+        let reads_out: Reads = Rc::new(RefCell::new(Vec::new()));
+        let roots = Rc::new(Roots::new(roots));
+        let cache = Rc::new(RefCell::new(ChunkCache::new()));
 
         let exec = state
             .try_enter(|ctx| {
                 // The libraries `piccolo` does not ship: patterns, formatting,
                 // `os`, `utf8`, `load` and LuaTeX's `math.pow`.
-                crate::stdlib::install(ctx, start, Rc::clone(&reads_in), Rc::clone(&reads_out));
+                crate::stdlib::install(
+                    ctx,
+                    start,
+                    Rc::clone(&reads_in),
+                    Rc::clone(&reads_out),
+                    Rc::clone(&cache),
+                    Rc::clone(&roots),
+                );
                 // The sink the `tex` library writes through: what a chunk
                 // wrote, in the order it wrote it.  The bytes are Lua's own,
                 // not UTF-8 in general, so they are taken as bytes.
@@ -519,18 +810,15 @@ impl Lua {
                     })
                 };
                 // `require "a.b"` asks this for `a/b.lua` or `a/b/init.lua`
-                // wherever it sits under a root.
+                // under a root; the host hands back the path it found.
                 let find = {
-                    let modules = Rc::clone(&modules);
+                    let roots = Rc::clone(&roots);
                     Callback::from_fn(&ctx, move |ctx, _, mut stack| {
                         let name: String = stack.consume(ctx)?;
                         let stem = name.replace('.', "/");
                         let file = format!("{stem}.lua");
                         let init = format!("{stem}/init.lua");
-                        let found = modules
-                            .get(&file)
-                            .or_else(|| modules.get(&init))
-                            .cloned();
+                        let found = roots.resolve(&file).or_else(|| roots.resolve(&init));
                         stack.push_back(match found {
                             Some(path) => {
                                 path.to_string_lossy().into_owned().into_value(ctx)
@@ -542,20 +830,46 @@ impl Lua {
                 };
                 // `kpse.find_file` is how pgf's Lua half asks the trees for a
                 // module by path -- `pgf/gd/trees` with kind `lua` -- so the
-                // same index answers, with the extension the caller said.
+                // same roots answer, with the extension the caller said.
                 let find_file = {
-                    let modules = Rc::clone(&modules);
+                    let roots = Rc::clone(&roots);
                     Callback::from_fn(&ctx, move |ctx, _, mut stack| {
                         let (name, kind): (String, Option<String>) = stack.consume(ctx)?;
                         let kind = kind.unwrap_or_else(|| "lua".to_string());
                         let with_kind = format!("{name}.{kind}");
-                        let found = modules.get(&name).or_else(|| modules.get(&with_kind)).cloned();
+                        let found =
+                            roots.resolve(&name).or_else(|| roots.resolve(&with_kind));
                         stack.push_back(match found {
                             Some(path) => {
                                 path.to_string_lossy().into_owned().into_value(ctx)
                             }
                             None => Value::Nil,
                         });
+                        Ok(CallbackReturn::Return)
+                    })
+                };
+                // The module searcher already resolved `path` through the
+                // roots; this loads exactly that host-chosen file.
+                let load_module = {
+                    let cache = Rc::clone(&cache);
+                    Callback::from_fn(&ctx, move |ctx, _, mut stack| {
+                        let path: LuaString = stack.consume(ctx)?;
+                        let key = String::from_utf8_lossy(path.as_bytes()).into_owned();
+                        let loaded = std::fs::read(&key)
+                            .map_err(|err| err.to_string())
+                            .and_then(|source| {
+                                load_cached(ctx, &cache, &key, &source)
+                                    .map_err(|err| err.to_string())
+                            });
+                        match loaded {
+                            Ok(closure) => {
+                                stack.push_back(closure.into_value(ctx));
+                            }
+                            Err(message) => {
+                                stack.push_back(Value::Nil);
+                                stack.push_back(message.into_value(ctx));
+                            }
+                        }
                         Ok(CallbackReturn::Return)
                     })
                 };
@@ -645,46 +959,42 @@ impl Lua {
                     })
                 };
                 let read_file = {
-                    let modules = Rc::clone(&modules);
+                    let roots = Rc::clone(&roots);
                     Callback::from_fn(&ctx, move |ctx, _, mut stack| {
                         let name: LuaString = stack.consume(ctx)?;
                         let key = String::from_utf8_lossy(name.as_bytes()).into_owned();
-                        match modules.get(&key) {
-                            Some(path) => match std::fs::read(path) {
-                                Ok(bytes) => stack.push_back(ctx.intern(&bytes).into_value(ctx)),
-                                Err(_) => stack.push_back(Value::Nil),
-                            },
-                            None => stack.push_back(Value::Nil),
+                        match roots.resolve(&key).map(std::fs::read) {
+                            Some(Ok(bytes)) => stack.push_back(ctx.intern(&bytes).into_value(ctx)),
+                            _ => stack.push_back(Value::Nil),
                         }
                         Ok(CallbackReturn::Return)
                     })
                 };
                 let loadfile = {
-                    let modules = Rc::clone(&modules);
+                    let roots = Rc::clone(&roots);
+                    let cache = Rc::clone(&cache);
                     Callback::from_fn(&ctx, move |ctx, _, mut stack| {
                         let path: LuaString = stack.consume(ctx)?;
                         let key = String::from_utf8_lossy(path.as_bytes()).into_owned();
-                        let loaded = modules
-                            .get(&key)
-                            .ok_or_else(|| format!("{key}: No such file or directory"))
-                            .and_then(|resolved| {
-                                std::fs::read(resolved)
-                                    .map_err(|err| err.to_string())
-                                    .and_then(|source| {
-                                        Closure::load(ctx, Some(key.as_str()), &source)
-                                            .map_err(|err| err.to_string())
-                                    })
-                            });
-                    match loaded {
-                        Ok(closure) => {
-                            stack.push_back(closure.into_value(ctx));
+                        let loaded = match roots.resolve(&key) {
+                            Some(resolved) => std::fs::read(resolved)
+                                .map_err(|err| err.to_string())
+                                .and_then(|source| {
+                                    load_cached(ctx, &cache, &key, &source)
+                                        .map_err(|err| err.to_string())
+                                }),
+                            None => Err(format!("{key}: No such file or directory")),
+                        };
+                        match loaded {
+                            Ok(closure) => {
+                                stack.push_back(closure.into_value(ctx));
+                            }
+                            Err(message) => {
+                                stack.push_back(Value::Nil);
+                                stack.push_back(message.into_value(ctx));
+                            }
                         }
-                        Err(message) => {
-                            stack.push_back(Value::Nil);
-                            stack.push_back(message.into_value(ctx));
-                        }
-                    }
-                    Ok(CallbackReturn::Return)
+                        Ok(CallbackReturn::Return)
                     })
                 };
                 let env = ctx.globals();
@@ -697,6 +1007,7 @@ impl Lua {
                         enable,
                         find,
                         find_file,
+                        load_module,
                         box_read,
                         box_copy,
                         box_write,
@@ -713,6 +1024,21 @@ impl Lua {
         state
             .execute::<()>(&exec)
             .expect("the tex library is the one this crate writes");
+        let callback_state = crate::callback::CallbackState::new(Rc::clone(&host));
+        let tex_state = crate::texlib::TexState::new(Rc::clone(&host));
+        let token_state = crate::tokens::TokenState::new(Rc::clone(&host));
+        let pdf_state = crate::pdf::PdfState::new(Rc::clone(&host));
+        let node_state = crate::node::NodeState::new(Rc::clone(&host));
+        state
+            .try_enter(|ctx| {
+                crate::callback::install(ctx, &callback_state);
+                crate::texlib::install(ctx, &tex_state);
+                crate::tokens::install(ctx, &token_state);
+                crate::pdf::install(ctx, &pdf_state);
+                crate::node::install_node_library(ctx, &node_state);
+                Ok(())
+            })
+            .expect("the LuaTeX libraries install without engine state");
         Lua {
             state: RefCell::new(state),
             out,
@@ -722,7 +1048,17 @@ impl Lua {
             toks_in,
             reads_out,
             reads_in,
+            cache,
+            host,
         }
+    }
+
+    /// Install new engine hooks for subsequent chunks.
+    ///
+    /// The libraries share this cell, so replacing the host takes effect for
+    /// the next `tex.*` / `node.*` / `token.*` / `pdf.*` / `callback.*` call.
+    pub fn install_host(&mut self, host: Box<dyn Host>) {
+        *self.host.borrow_mut() = host;
     }
 
     /// Run a chunk and take back what it wrote.
@@ -741,9 +1077,7 @@ impl Lua {
             .state
             .borrow_mut()
             .try_enter(|ctx| {
-                let env = ctx.globals();
-                let closure =
-                    Closure::load_with_env(ctx, Some("\\directlua"), code.as_bytes(), env)?;
+                let closure = load_cached(ctx, &self.cache, "\\directlua", code.as_bytes())?;
                 let exec = Executor::start(ctx, closure.into(), ());
                 Ok(ctx.stash(exec))
             })
@@ -765,7 +1099,26 @@ impl Lua {
     /// as `\the\toks<n>` prints them.  A read cannot be deferred -- the value
     /// is used inside the chunk -- so the engine snapshots before running.
     pub fn prime(&mut self, input: &Input) {
-        *self.toks_in.borrow_mut() = input.toks.clone();
-        *self.reads_in.borrow_mut() = input.reads.clone();
+        self.toks_in.borrow_mut().clone_from(&input.toks);
+        self.reads_in.borrow_mut().clone_from(&input.reads);
+    }
+
+    /// Hand the interpreter state by ownership, without cloning it.
+    pub fn prime_owned(&mut self, input: Input) {
+        let Input { toks, reads } = input;
+        *self.toks_in.borrow_mut() = toks;
+        *self.reads_in.borrow_mut() = reads;
+    }
+
+    /// The interpreter's arena memory use, as `piccolo` reports it.
+    #[must_use]
+    pub fn total_memory(&self) -> usize {
+        self.state.borrow().total_memory()
+    }
+
+    /// How many compiled chunks the bounded cache currently holds.
+    #[must_use]
+    pub fn cached_chunks(&self) -> usize {
+        self.cache.borrow().len()
     }
 }
