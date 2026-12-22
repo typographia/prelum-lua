@@ -53,6 +53,7 @@ tex = tex or {}
 -- One chunk per call, so the order the chunk wrote in is the order TeX
 -- reads.  `print` ends each argument with a line, `sprint` puts nothing
 -- between them, and `write` writes other characters (`tex.write`).
+local newline = string.char(10)
 local function value_text(value)
   if type(value) == 'userdata' and token and token._prelum_text then
     local text = token._prelum_text(value)
@@ -60,17 +61,59 @@ local function value_text(value)
   end
   return tostring(value), false
 end
-local function emit(text, other, to_transcript)
-  sink(text, other and true or false, to_transcript and true or false)
+local function printable(value)
+  local kind = type(value)
+  if kind == 'string' or kind == 'number' then return true end
+  if kind == 'userdata' and token and token._prelum_text then
+    return token._prelum_text(value) ~= nil
+  end
+  return false
 end
-local function emit_segments(segments, other, to_transcript)
+local function has_tostring(value)
+  if type(value) ~= 'table' then return false end
+  if not getmetatable then return false end
+  local meta = getmetatable(value)
+  if type(meta) ~= 'table' then return false end
+  if rawget and rawget(meta, '__tostring') ~= nil then return true end
+  return meta.__tostring ~= nil
+end
+local function append_value(segments, value, with_newline)
+  if type(value) == 'table' and not has_tostring(value) then
+    local index = 1
+    while true do
+      local item = value[index]
+      if not printable(item) then break end
+      local text, is_token = value_text(item)
+      segments[#segments + 1] = {text, is_token}
+      if with_newline then segments[#segments + 1] = {newline, false} end
+      index = index + 1
+    end
+  else
+    local text, is_token = value_text(value)
+    segments[#segments + 1] = {text, is_token}
+    if with_newline then segments[#segments + 1] = {newline, false} end
+  end
+end
+local function emit(text, other, to_transcript, selector)
+  sink(text, other and true or false, to_transcript and true or false, selector)
+end
+local function emit_segments(segments, other, to_transcript, selector)
   local buffer = {}
   local buffer_token = nil
   local function flush()
     if #buffer > 0 then
       local flag = other
-      if buffer_token then flag = false end
-      sink(table.concat(buffer), flag and true or false, to_transcript and true or false)
+      local chunk_selector = selector
+      if buffer_token then
+        flag = false
+        chunk_selector = nil
+      end
+      sink(
+        table.concat(buffer),
+        flag and true or false,
+        to_transcript and true or false,
+        chunk_selector
+      )
       buffer = {}
       buffer_token = nil
     end
@@ -84,19 +127,21 @@ local function emit_segments(segments, other, to_transcript)
   end
   flush()
   if #segments == 0 then
-    sink("", other and true or false, to_transcript and true or false)
+    sink("", other and true or false, to_transcript and true or false, selector)
   end
 end
-local function output_selector(default_other, ...)
+local function output_selector(...)
   local count = select('#', ...)
-  local first = select(1, ...)
-  local other = default_other
+  local selector = nil
   local start = 1
-  if count > 1 and type(first) == 'number' and first < 0 then
-    other = (first == -2)
-    start = 2
+  if count > 1 then
+    local first = select(1, ...)
+    if type(first) == 'number' then
+      selector = first
+      start = 2
+    end
   end
-  return other, start, count
+  return selector, start, count
 end
 -- `tex.enableprimitives(prefix, list)` defines \<prefix><primitive>; the
 -- names go back to the engine, which owns the eqtb.
@@ -110,31 +155,27 @@ function tex.enableprimitives(prefix, names)
   end
 end
 function tex.print(...)
-  local other, start, count = output_selector(false, ...)
+  local selector, start, count = output_selector(...)
   local segments = {}
   for i = start, count do
-    local text, is_token = value_text((select(i, ...)))
-    segments[#segments + 1] = {text, is_token}
-    segments[#segments + 1] = {"\n", false}
+    append_value(segments, (select(i, ...)), true)
   end
-  emit_segments(segments, other, false)
+  emit_segments(segments, false, false, selector)
 end
 function tex.sprint(...)
-  local other, start, count = output_selector(false, ...)
+  local selector, start, count = output_selector(...)
   local segments = {}
   for i = start, count do
-    local text, is_token = value_text((select(i, ...)))
-    segments[#segments + 1] = {text, is_token}
+    append_value(segments, (select(i, ...)), false)
   end
-  emit_segments(segments, other, false)
+  emit_segments(segments, false, false, selector)
 end
 function tex.write(...)
   local segments = {}
   for i = 1, select('#', ...) do
-    local text, is_token = value_text((select(i, ...)))
-    segments[#segments + 1] = {text, is_token}
+    append_value(segments, (select(i, ...)), false)
   end
-  emit_segments(segments, true, false)
+  emit_segments(segments, true, false, nil)
 end
 -- `tex.box[n]` is a box register.  The eqtb is the engine's, so a chunk is
 -- handed an opaque handle and the move is reported: pgf's graph drawing
@@ -186,24 +227,19 @@ function tex.cprint(catcode, ...)
   end
   local segments = {}
   local count = select('#', ...)
-  if type((select(1, ...))) == 'table' then
-    local values = select(1, ...)
-    local index = 1
-    while values[index] ~= nil do
-      local text, is_token = value_text(values[index])
-      segments[#segments + 1] = {text, is_token}
-      index = index + 1
-    end
+  local first = select(1, ...)
+  if type(first) == 'table' and not has_tostring(first) then
+    append_value(segments, first, false)
   else
     for i = 1, count do
-      local text, is_token = value_text((select(i, ...)))
-      segments[#segments + 1] = {text, is_token}
+      append_value(segments, (select(i, ...)), false)
     end
   end
-  emit_segments(segments, other, false)
+  emit_segments(segments, other, false, nil)
 end
--- `tex.tprint` prints a list of token tables as input; the table's first
--- numeric slot, when present, is its catcode.
+-- `tex.tprint` is repeated `tex.sprint(table_id, ...)` calls: the first
+-- numeric slot of each table is the catcode table selector (-1 active, -2
+-- detokenized, >= 0 user table id).
 function tex.tprint(...)
   for i = 1, select('#', ...) do
     local value = select(i, ...)
@@ -211,18 +247,21 @@ function tex.tprint(...)
       error("no string to print", 2)
     end
     local start = 1
-    local other = false
+    local selector = nil
     if type(value[1]) == 'number' then
-      local selector = value[1]
-      other = (selector == -2 or selector == 12)
+      selector = value[1]
       start = 2
     end
     local segments = {}
-    for j = start, #value do
-      local text, is_token = value_text(value[j])
+    local index = start
+    while true do
+      local item = value[index]
+      if not printable(item) then break end
+      local text, is_token = value_text(item)
       segments[#segments + 1] = {text, is_token}
+      index = index + 1
     end
-    emit_segments(segments, other, false)
+    emit_segments(segments, false, false, selector)
   end
 end
 -- The one node operation pgf's binding needs: a handle for a copy.  A real
@@ -272,21 +311,35 @@ end
 -- both the log and the terminal, so `log` and `term` are the same stream and
 -- `none` writes nothing; the argument is read rather than ignored, because a
 -- chunk that says `none` must not appear in the log.
-local function texio_emit(newline, ...)
+local function texio_emit(wants_newline, ...)
   local count = select('#', ...)
-  local first = select(1, ...)
-  local target = nil
+  if count == 0 then
+    error("no string to print", 2)
+  end
+  local last = select(count, ...)
+  local last_kind = type(last)
+  if last_kind ~= 'string' and last_kind ~= 'number' then
+    error("no string to print", 2)
+  end
   local from = 1
-  if count > 1 and (first == "log" or first == "term" or first == "none" or first == "term and log") then
-    target = first
+  if count > 1 then
+    local first = select(1, ...)
+    local first_kind = type(first)
+    if first_kind ~= 'string' and first_kind ~= 'number' then
+      error("first argument is not 'term and log', 'term', 'log' or a number", 2)
+    end
     from = 2
   end
-  if target == "none" then return end
   local parts = {}
   for i = from, count do
-    parts[#parts + 1] = tostring((select(i, ...)))
+    local value = select(i, ...)
+    local kind = type(value)
+    if kind ~= 'string' and kind ~= 'number' then
+      error("argument is not a string", 2)
+    end
+    parts[#parts + 1] = tostring(value)
   end
-  if newline then parts[#parts + 1] = "\n" end
+  if wants_newline then parts[#parts + 1] = newline end
   transcript(parts)
 end
 texio = {
@@ -808,6 +861,7 @@ impl Lua {
         let reads_out: Reads = Rc::new(RefCell::new(Vec::new()));
         let roots = Rc::new(Roots::new(roots));
         let cache = Rc::new(RefCell::new(ChunkCache::new()));
+        let tex_state = crate::texlib::TexState::new(Rc::clone(&host));
 
         let exec = state
             .try_enter(|ctx| {
@@ -826,12 +880,31 @@ impl Lua {
                 // not UTF-8 in general, so they are taken as bytes.
                 let sink = {
                     let out = Rc::clone(&out);
+                    let selector_state = Rc::clone(&tex_state);
                     Callback::from_fn(&ctx, move |ctx, _, mut stack| {
-                        let (bytes, other, to_transcript): (LuaString, bool, bool) =
-                            stack.consume(ctx)?;
+                        let (bytes, base_other, to_transcript, selector_value): (
+                            LuaString,
+                            bool,
+                            bool,
+                            Value,
+                        ) = stack.consume(ctx)?;
+                        let selector = match selector_value {
+                            Value::Integer(number) => Some(number),
+                            Value::Number(number) => Some(
+                                if number.is_finite() && number.fract() == 0.0 {
+                                    number as i64
+                                } else {
+                                    0
+                                },
+                            ),
+                            _ => None,
+                        };
+                        let (other, catcode_table) = selector_state
+                            .normalize_output_selector(selector, base_other);
                         out.borrow_mut().push(Chunk {
                             text: bytes.as_bytes().to_vec(),
                             other,
+                            catcode_table,
                             destination: if to_transcript {
                                 ChunkDestination::Transcript
                             } else {
@@ -1077,7 +1150,6 @@ impl Lua {
             .execute::<()>(&exec)
             .expect("the tex library is the one this crate writes");
         let callback_state = crate::callback::CallbackState::new(Rc::clone(&host));
-        let tex_state = crate::texlib::TexState::new(Rc::clone(&host));
         let token_state = crate::tokens::TokenState::new(Rc::clone(&host));
         let pdf_state = crate::pdf::PdfState::new(Rc::clone(&host));
         let node_state = crate::node::NodeState::new(Rc::clone(&host));

@@ -61,7 +61,7 @@ fn print_puts_each_argument_on_a_line_of_its_own() {
 fn an_argument_is_printed_the_way_lua_prints_it() {
     // `tostring`, not a Rust conversion: a number is Lua's number, and a
     // table with a `__tostring` prints itself.
-    assert_eq!(run("tex.sprint(1 + 1, 0.5)"), b"20.5");
+    assert_eq!(run("tex.sprint(1 + 1) tex.sprint(0.5)"), b"20.5");
     assert_eq!(
         run(r#"tex.sprint(setmetatable({}, {__tostring = function() return "T" end}))"#),
         b"T"
@@ -128,15 +128,18 @@ fn available_agrees_with_the_feature() {
 #[test]
 fn find_searches_plain_and_pattern_strings() {
     assert_eq!(
-        run(r#"tex.sprint(string.find("hello world", "wor"))"#),
+        run(r#"local a, b = string.find("hello world", "wor") tex.sprint(tostring(a), tostring(b))"#),
         b"79"
     );
     // No specials means the plain path, and it still returns positions.
     assert_eq!(
-        run(r#"tex.sprint(string.find("a.b", ".", 1, true))"#),
+        run(r#"local a, b = string.find("a.b", ".", 1, true) tex.sprint(tostring(a), tostring(b))"#),
         b"22"
     );
-    assert_eq!(run(r#"tex.sprint(string.find("hello", "l+"))"#), b"34");
+    assert_eq!(
+        run(r#"local a, b = string.find("hello", "l+") tex.sprint(tostring(a), tostring(b))"#),
+        b"34"
+    );
     assert_eq!(
         run(r#"tex.sprint(string.find("abc", "x") == nil)"#),
         b"true"
@@ -322,8 +325,8 @@ tex.sprint((name:gsub("%.", sep)))
 local it, state, control = ipairs({10})
 local pit, pstate, pcontrol = pairs({a = 1})
 tex.sprint(
-  select("#", ipairs({})), "|", type(it), "|", type(state), "|", control, "|",
-  select("#", pairs({})), "|", type(pit), "|", type(pstate), "|", tostring(pcontrol)
+  tostring(select("#", ipairs({}))), "|", type(it), "|", type(state), "|", control, "|",
+  tostring(select("#", pairs({}))), "|", type(pit), "|", type(pstate), "|", tostring(pcontrol)
 )
 "##,
     );
@@ -357,7 +360,7 @@ fn luatex_string_extensions_follow_the_reference() {
         b"65:66,67:nil"
     );
     assert_eq!(
-        run(r#"local out = {} for c in string.characters("a" .. string.char(0xC3, 0xA9)) do out[#out + 1] = c end tex.sprint(#out, ",", out[1], ",", string.byte(out[2]), ",", string.byte(out[3]))"#),
+        run(r#"local out = {} for c in string.characters("a" .. string.char(0xC3, 0xA9)) do out[#out + 1] = c end tex.sprint(tostring(#out), ",", out[1], ",", string.byte(out[2]), ",", string.byte(out[3]))"#),
         b"3,a,195,169"
     );
     assert_eq!(
@@ -365,7 +368,7 @@ fn luatex_string_extensions_follow_the_reference() {
         b"A:B,C:"
     );
     assert_eq!(
-        run(r#"local out = {} for c in string.utfcharacters("h" .. string.char(0xC3, 0xA9) .. string.char(255) .. "b") do out[#out + 1] = c end tex.sprint(#out, "|", out[2], "|", out[3] == string.char(0xEF, 0xBF, 0xBD), "|", out[4])"#),
+        run(r#"local out = {} for c in string.utfcharacters("h" .. string.char(0xC3, 0xA9) .. string.char(255) .. "b") do out[#out + 1] = c end tex.sprint(tostring(#out), "|", out[2], "|", out[3] == string.char(0xEF, 0xBF, 0xBD), "|", out[4])"#),
         "4|\u{e9}|true|b".as_bytes()
     );
     assert_eq!(
@@ -385,7 +388,7 @@ fn luatex_string_extensions_follow_the_reference() {
         b"A"
     );
     assert_eq!(
-        run(r#"local a, b = string.utfvalue("h" .. string.char(0xC3, 0xA9)) tex.sprint(a, ",", b)"#),
+        run(r#"local a, b = string.utfvalue("h" .. string.char(0xC3, 0xA9)) tex.sprint(tostring(a), ",", tostring(b))"#),
         b"104,233"
     );
     assert_eq!(
@@ -397,7 +400,7 @@ fn luatex_string_extensions_follow_the_reference() {
         b"2"
     );
     assert_eq!(
-        run(r#"local t = string.bytetable("AB") tex.sprint(#t, ",", t[1], ",", t[2])"#),
+        run(r#"local t = string.bytetable("AB") tex.sprint(tostring(#t), ",", t[1], ",", t[2])"#),
         b"2,65,66"
     );
     assert_eq!(
@@ -417,7 +420,7 @@ fn luatex_string_extensions_follow_the_reference() {
         b"a|b"
     );
     assert_eq!(
-        run(r#"local t = string.explode("") tex.sprint(#t, ",", t[1] == "")"#),
+        run(r#"local t = string.explode("") tex.sprint(tostring(#t), ",", t[1] == "")"#),
         b"1,true"
     );
 }
@@ -453,11 +456,12 @@ fn tex_output_catcode_tables_and_token_text() {
     assert_eq!(run(r#"tex.cprint(12, {"a", 1})"#), b"a1");
 
     let output = Lua::new()
-        .run(r#"tex.tprint({-2, "a b"}, {12, "c"})"#)
+        .run(r#"tex.tprint({-2, "a b"}, {-1, "c"})"#)
         .expect("the chunk runs");
     assert_eq!(text(&output), b"a bc");
     assert_eq!(output.chunks.len(), 2);
-    assert!(output.chunks.iter().all(|chunk| chunk.other));
+    assert!(output.chunks[0].other);
+    assert!(!output.chunks[1].other);
 
     let output = Lua::new()
         .run(r#"tex.sprint(-2, token.create(string.byte('{')), "x", token.create(string.byte('}')))"#)
@@ -479,6 +483,171 @@ fn texio_combined_target_and_single_argument_text() {
     );
     assert_eq!(transcript_of(r#"texio.write_nl("log")"#), b"log\n");
     assert_eq!(transcript_of(r#"texio.write("none")"#), b"none");
+}
+
+#[cfg(feature = "lua")]
+#[test]
+fn print_selectors_cover_positive_tables_and_invalid_fallback() {
+    let lua = Lua::new();
+    // An invalid positive table id is consumed as a selector and falls back
+    // to the active table.
+    let output = lua.run(r#"tex.sprint(9, "x")"#).expect("selector runs");
+    assert_eq!(text(&output), b"x");
+    assert_eq!(output.chunks[0].catcode_table, None);
+    assert!(!output.chunks[0].other);
+
+    let output = lua
+        .run(r#"tex.print(9, "x", "y")"#)
+        .expect("print selector runs");
+    assert_eq!(text(&output), b"x\ny\n");
+    assert_eq!(output.chunks.len(), 1);
+    assert_eq!(output.chunks[0].catcode_table, None);
+
+    // A single numeric argument is a value, not a selector.
+    assert_eq!(run(r#"tex.print(5)"#), b"5\n");
+
+    let output = lua
+        .run(r#"tex.sprint(-2, "a b")"#)
+        .expect("detokenized selector runs");
+    assert!(output.chunks[0].other);
+    assert_eq!(output.chunks[0].catcode_table, None);
+    let output = lua
+        .run(r#"tex.sprint(-1, "a")"#)
+        .expect("active selector runs");
+    assert!(!output.chunks[0].other);
+    assert_eq!(output.chunks[0].catcode_table, None);
+    let output = lua
+        .run(r#"tex.sprint(-3, "a")"#)
+        .expect("invalid selector falls back");
+    assert_eq!(text(&output), b"a");
+    assert!(!output.chunks[0].other);
+    assert_eq!(output.chunks[0].catcode_table, None);
+
+    // Once a table is materialised, the selector carries its id.
+    let output = lua
+        .run(r#"tex.setcatcode(1, 65, 12) tex.sprint(1, "abc")"#)
+        .expect("positive table selector runs");
+    assert_eq!(text(&output), b"abc");
+    let last = output.chunks.last().expect("a chunk");
+    assert_eq!(last.catcode_table, Some(1));
+    assert!(!last.other);
+
+    let output = lua
+        .run(r#"tex.tprint({1, "x"}, {-2, "y"}, {9, "z"})"#)
+        .expect("tprint selectors run");
+    assert_eq!(text(&output), b"xyz");
+    assert_eq!(output.chunks[0].catcode_table, Some(1));
+    assert!(output.chunks[1].other);
+    assert_eq!(output.chunks[2].catcode_table, None);
+
+    // `tex.cprint` selects a catcode, not a catcode table.
+    let output = lua
+        .run(r#"tex.cprint(12, "a") tex.cprint(10, "b")"#)
+        .expect("cprint runs");
+    assert!(output.chunks[0].other);
+    assert!(!output.chunks[1].other);
+}
+
+#[cfg(feature = "lua")]
+#[test]
+fn print_and_write_accept_table_arrays_and_stop_at_non_printable() {
+    assert_eq!(run(r#"tex.sprint({"a", "b", 3})"#), b"ab3");
+    assert_eq!(run(r#"tex.sprint({"a", true, "b"})"#), b"a");
+    assert_eq!(run(r#"tex.print({"a", "b"})"#), b"a\nb\n");
+    let output = Lua::new()
+        .run(r#"tex.write({"a", 2, "b"})"#)
+        .expect("write table array runs");
+    assert_eq!(text(&output), b"a2b");
+    assert!(output.chunks.iter().all(|chunk| chunk.other));
+}
+
+#[cfg(feature = "lua")]
+#[test]
+fn catcode_table_arguments_validate_and_stay_bounded() {
+    let lua = Lua::new();
+    let output = lua
+        .run(
+            r#"
+tex.setcatcode(1, 65, 12)
+tex.setcatcode("global", 1, 0xFEFF, 11)
+tex.sprint(
+  tostring(tex.getcatcode(1, 65)), ",",
+  tostring(tex.getcatcode(1, 97)), ",",
+  tostring(tex.getcatcode(1, 0xFEFF))
+)
+"#,
+        )
+        .expect("catcode table get/set runs");
+    assert_eq!(text(&output), b"12,11,11");
+
+    let message = Lua::new()
+        .run(r#"tex.getcatcode(65)"#)
+        .expect_err("the active table still needs the host")
+        .to_string();
+    assert!(message.contains("requires a host hook"), "{message}");
+
+    let cases = [
+        (r#"tex.setcatcode(1, 65, 16)"#, "incorrect character value 16"),
+        (r#"tex.setcatcode(1, -1, 12)"#, "incorrect character value -1"),
+        (r#"tex.setcatcode(-1, 65, 12)"#, "incorrect catcode table value -1"),
+        (r#"tex.setcatcode(32768, 65, 12)"#, "incorrect catcode table value 32768"),
+        (r#"tex.setcatcode(1, 65)"#, "incorrect character value 65"),
+        (r#"tex.setcatcode(1, 65, 12, 13)"#, "wrong number of arguments"),
+        (r#"tex.setcatcode()"#, "wrong number of arguments"),
+        (r#"tex.getcatcode(1, 1114112)"#, "incorrect character value 1114112"),
+        (r#"tex.getcatcode(-1, 65)"#, "incorrect catcode table value -1"),
+        (r#"tex.getcatcode()"#, "wrong number of arguments"),
+        (r#"tex.getcatcode(1, 65, 1)"#, "wrong number of arguments"),
+    ];
+    for (code, expected) in cases {
+        let message = Lua::new()
+            .run(code)
+            .expect_err("the malformed call raises")
+            .to_string();
+        assert!(message.contains(expected), "{code}: {message}");
+    }
+
+    let output = lua
+        .run(
+            r#"
+local ok, failed = 0, 0
+for i = 1, 300 do
+  local good = pcall(function() tex.setcatcode(i, 65, 12) end)
+  if good then ok = ok + 1 else failed = failed + 1 end
+end
+tex.sprint(tostring(ok), ",", tostring(failed))
+"#,
+        )
+        .expect("the bounded store loop runs");
+    assert_eq!(text(&output), b"256,44");
+}
+
+#[cfg(feature = "lua")]
+#[test]
+fn texio_targets_are_strict_and_unknown_strings_are_consumed() {
+    assert_eq!(transcript_of(r#"texio.write("unknown", "X")"#), b"X");
+    assert_eq!(transcript_of(r#"texio.write(1, "N")"#), b"N");
+    assert_eq!(transcript_of(r#"texio.write("log", 42, "x")"#), b"42x");
+    assert_eq!(transcript_of(r#"texio.write(42)"#), b"42");
+    assert_eq!(transcript_of(r#"texio.write("none", "gone")"#), b"gone");
+
+    let cases = [
+        (r#"texio.write()"#, "no string to print"),
+        (r#"texio.write(nil)"#, "no string to print"),
+        (r#"texio.write({})"#, "no string to print"),
+        (r#"texio.write(true, "B")"#, "first argument is not"),
+        (r#"texio.write({}, "T")"#, "first argument is not"),
+        (r#"texio.write("log", true)"#, "no string to print"),
+        (r#"texio.write("log", true, "b")"#, "argument is not a string"),
+        (r#"texio.write("log", "a", true, "b")"#, "argument is not a string"),
+    ];
+    for (code, expected) in cases {
+        let message = Lua::new()
+            .run(code)
+            .expect_err("the malformed texio call raises")
+            .to_string();
+        assert!(message.contains(expected), "{code}: {message}");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -768,12 +937,15 @@ fn a_texio_target_is_read() {
         transcript_of(r#"texio.write("log", "a") texio.write("term", "b")"#),
         b"ab"
     );
+    // LuaTeX reads any string or number first argument as the target when
+    // there are other arguments; an unknown string falls back to
+    // "term and log", so it is consumed rather than printed.
     assert_eq!(
         transcript_of(r#"texio.write("none", "gone") texio.write("kept")"#),
-        b"kept"
+        b"gonekept"
     );
-    // A first argument that is not a target is part of the message.
-    assert_eq!(transcript_of(r#"texio.write("plain", " text")"#), b"plain text");
+    assert_eq!(transcript_of(r#"texio.write("plain", " text")"#), b" text");
+    assert_eq!(transcript_of(r#"texio.write(1, "num")"#), b"num");
 }
 #[cfg(feature = "lua")]
 #[test]
@@ -867,7 +1039,7 @@ fn repeated_machine_reads_replay_in_order() {
         ],
     });
     let output = replay
-        .run(r#"tex.sprint(os.clock(), " ", os.clock())"#)
+        .run(r#"tex.sprint(tostring(os.clock()), " ", tostring(os.clock()))"#)
         .expect("the chunk runs");
     assert_eq!(text(&output), b"0.5 1.5");
     assert_eq!(output.reads.len(), 2);
@@ -883,7 +1055,7 @@ fn repeated_machine_reads_replay_in_order() {
         ],
     });
     let output = replay
-        .run(r#"tex.sprint(os.time(), " ", os.time())"#)
+        .run(r#"tex.sprint(tostring(os.time()), " ", tostring(os.time()))"#)
         .expect("the chunk runs");
     assert_eq!(text(&output), b"100 200");
 }
@@ -1153,7 +1325,7 @@ fn chunk_cache_reuses_runs_and_respects_changes_and_limits() {
             r#"
 local a = load("return value", "=chunk", "t", { value = 5 })
 local b = load("return value", "=chunk", "t", { value = 9 })
-tex.sprint(a(), ",", b())
+tex.sprint(tostring(a()), ",", tostring(b()))
 "#,
         )
         .expect("the chunk runs");

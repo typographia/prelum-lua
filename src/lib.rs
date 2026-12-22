@@ -123,6 +123,10 @@ pub struct Chunk {
     pub text: Vec<u8>,
     /// Whether they are other characters, as `tex.write` writes them.
     pub other: bool,
+    /// The positive catcode table `tex.print(table, ...)` selected, when it
+    /// named an initialised table.  `None` is the active table (or the
+    /// detokenized `-2` selector, which `other` records).
+    pub catcode_table: Option<u16>,
     /// Where the bytes go: the input or the transcript.
     pub destination: ChunkDestination,
 }
@@ -135,6 +139,9 @@ pub const fn available() -> bool {
 
 #[cfg(feature = "lua")]
 mod callback;
+
+#[cfg(feature = "lua")]
+mod cattables;
 
 #[cfg(feature = "lua")]
 mod format;

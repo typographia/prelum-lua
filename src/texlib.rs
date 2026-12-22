@@ -14,6 +14,9 @@ use piccolo::{
     Callback, CallbackReturn, Context, Error as LuaError, IntoValue, Table, Value,
 };
 
+use crate::cattables::{
+    CatcodeTables, CATCODE_TABLE_MAX, MAX_CATCODE, MAX_CHARACTER,
+};
 use crate::host::{GlueSpec, SharedHost, TexKind, TexRegister, TexValue};
 use crate::luatex_data::TEX_FUNCTIONS;
 
@@ -615,6 +618,7 @@ impl TexRandom {
 pub(crate) struct TexState {
     host: SharedHost,
     rng: RefCell<TexRandom>,
+    catcode_tables: RefCell<CatcodeTables>,
 }
 
 impl TexState {
@@ -622,7 +626,44 @@ impl TexState {
         Rc::new(TexState {
             host,
             rng: RefCell::new(TexRandom::default()),
+            catcode_tables: RefCell::new(CatcodeTables::new()),
         })
+    }
+
+    /// Whether a positive catcode-table id names an initialised table.
+    fn catcode_table_valid(&self, table: i64) -> bool {
+        if !(0..=CATCODE_TABLE_MAX).contains(&table) {
+            return false;
+        }
+        if self.catcode_tables.borrow().is_valid(table) {
+            return true;
+        }
+        self.host.borrow_mut().tex_catcode_table_valid(table)
+    }
+
+    /// Normalise the optional catcode selector shared by `tex.print`,
+    /// `tex.sprint` and `tex.tprint`.
+    ///
+    /// `-1` is the active table, `-2` is the detokenized `\the\toks` regime
+    /// (`other`), a valid `>= 0` id selects that user table, and anything
+    /// else falls back to the active table, matching `do_luacprint` in
+    /// `ltexlib.c`.
+    pub(crate) fn normalize_output_selector(
+        &self,
+        selector: Option<i64>,
+        base_other: bool,
+    ) -> (bool, Option<u16>) {
+        match selector {
+            Some(-2) => (true, None),
+            Some(table) if (0..=CATCODE_TABLE_MAX).contains(&table) => {
+                if self.catcode_table_valid(table) {
+                    (false, u16::try_from(table).ok())
+                } else {
+                    (base_other, None)
+                }
+            }
+            _ => (base_other, None),
+        }
     }
 }
 
@@ -1111,6 +1152,46 @@ fn value_to_generic_tex<'gc>(
     }
 }
 
+fn lua_value_to_named_tex<'gc>(
+    ctx: Context<'gc>,
+    value: Value<'gc>,
+) -> Result<TexValue, LuaError<'gc>> {
+    match value {
+        Value::Integer(number) => Ok(TexValue::Int(number)),
+        Value::Number(number) => Ok(TexValue::Int(round_half_up(number))),
+        Value::Boolean(flag) => Ok(TexValue::Int(i64::from(flag))),
+        Value::String(text) => {
+            let text = String::from_utf8_lossy(text.as_bytes());
+            if let Some(integer) = parse_lua_integer(&text) {
+                Ok(TexValue::Int(integer))
+            } else if let Ok(dimension) = parse_dimension_result(text.trim()) {
+                Ok(TexValue::Int(dimension))
+            } else {
+                Ok(TexValue::String(text.into_owned()))
+            }
+        }
+        Value::Table(table) => {
+            let is_glue = ["width", "stretch", "shrink", "stretch_order", "shrink_order"]
+                .iter()
+                .any(|key| {
+                    let key = ctx.intern(key.as_bytes());
+                    !matches!(table.get_value(ctx, key), Value::Nil)
+                });
+            if is_glue {
+                Ok(TexValue::Glue(value_to_glue(
+                    ctx,
+                    value,
+                    "glue_spec expected",
+                )?))
+            } else {
+                value_to_generic_tex(ctx, value)
+            }
+        }
+        Value::Nil => Ok(TexValue::Nil),
+        other => value_to_generic_tex(ctx, other),
+    }
+}
+
 fn require_number<'gc>(ctx: Context<'gc>, value: Option<Value<'gc>>, what: &str) -> Result<i64, LuaError<'gc>> {
     match value {
         Some(value @ (Value::Integer(_) | Value::Number(_))) => {
@@ -1118,6 +1199,221 @@ fn require_number<'gc>(ctx: Context<'gc>, value: Option<Value<'gc>>, what: &str)
         }
         _ => Err(lua_error(ctx, format!("argument must be a number for {what}"))),
     }
+}
+
+fn strict_integer_arg<'gc>(
+    ctx: Context<'gc>,
+    value: Value<'gc>,
+    what: &str,
+) -> Result<i64, LuaError<'gc>> {
+    match value {
+        Value::Integer(number) => Ok(number),
+        Value::Number(number) => exact_float_integer(number).ok_or_else(|| {
+            lua_error(
+                ctx,
+                format!("number has no integer representation for tex.{what}"),
+            )
+        }),
+        Value::String(text) => {
+            let text = String::from_utf8_lossy(text.as_bytes());
+            parse_lua_integer(&text).ok_or_else(|| {
+                lua_error(ctx, format!("number expected for tex.{what}"))
+            })
+        }
+        other => Err(lua_error(
+            ctx,
+            format!("number expected for tex.{what}, got {}", other.type_name()),
+        )),
+    }
+}
+
+fn checked_character<'gc>(
+    ctx: Context<'gc>,
+    value: Value<'gc>,
+    max: i64,
+    what: &str,
+) -> Result<i64, LuaError<'gc>> {
+    let number = strict_integer_arg(ctx, value, what)?;
+    if !(0..=max).contains(&number) {
+        return Err(lua_error(
+            ctx,
+            format!("incorrect character value {number} for tex.{what}()"),
+        ));
+    }
+    Ok(number)
+}
+
+fn install_catcode_callbacks<'gc>(
+    ctx: Context<'gc>,
+    tex: Table<'gc>,
+    state: &Rc<TexState>,
+) {
+    tex.set_field(
+        ctx,
+        "getcatcode",
+        Callback::from_fn(&ctx, {
+            let state = Rc::clone(state);
+            move |ctx, _, mut stack| {
+                let args = args_of(&mut stack);
+                let (table, ch_value) = match args.as_slice() {
+                    [ch] => (None, *ch),
+                    [first, ch] => {
+                        let table = match first {
+                            Value::Integer(_) | Value::Number(_) => {
+                                Some(strict_integer_arg(ctx, *first, "getcatcode")?)
+                            }
+                            _ => None,
+                        };
+                        (table, *ch)
+                    }
+                    _ => {
+                        return Err(lua_error(
+                            ctx,
+                            "wrong number of arguments to tex.getcatcode",
+                        ));
+                    }
+                };
+                let ch = checked_character(ctx, ch_value, MAX_CHARACTER, "getcatcode")?;
+                let value = match table {
+                    None => {
+                        let raw = state
+                            .host
+                            .borrow_mut()
+                            .tex_get(TexKind::Catcode, &TexRegister::Index(ch))
+                            .map_err(|message| lua_error(ctx, message))?;
+                        tex_value_to_lua(ctx, raw)
+                    }
+                    Some(table) => {
+                        if !(0..=CATCODE_TABLE_MAX).contains(&table) {
+                            return Err(lua_error(
+                                ctx,
+                                format!(
+                                    "incorrect catcode table value {table} for tex.getcatcode()"
+                                ),
+                            ));
+                        }
+                        if let Some(code) = u16::try_from(table)
+                            .ok()
+                            .and_then(|table| state.catcode_tables.borrow().get(table, ch))
+                        {
+                            Value::Integer(i64::from(code))
+                        } else {
+                            let code = state
+                                .host
+                                .borrow_mut()
+                                .tex_get_catcode_in_table(table, ch)
+                                .map_err(|message| lua_error(ctx, message))?;
+                            Value::Integer(code)
+                        }
+                    }
+                };
+                stack.push_back(value);
+                Ok(CallbackReturn::Return)
+            }
+        }),
+    );
+    tex.set_field(
+        ctx,
+        "setcatcode",
+        Callback::from_fn(&ctx, {
+            let state = Rc::clone(state);
+            move |ctx, _, mut stack| {
+                let args = args_of(&mut stack);
+                let mut global = false;
+                let mut protected = false;
+                let mut index = 0usize;
+                while let Some(value) = args.get(index).copied() {
+                    let Value::String(flag) = value else {
+                        break;
+                    };
+                    if flag.as_bytes() == b"global" {
+                        global = true;
+                    } else if flag.as_bytes() == b"protected" {
+                        protected = true;
+                    } else {
+                        break;
+                    }
+                    index += 1;
+                }
+                let rest = &args[index.min(args.len())..];
+                let (table, ch_value, value) = match rest {
+                    [ch, value] => (None, *ch, *value),
+                    [table, ch, value] => {
+                        let table = strict_integer_arg(ctx, *table, "setcatcode")?;
+                        (Some(table), *ch, *value)
+                    }
+                    _ => {
+                        return Err(lua_error(
+                            ctx,
+                            "wrong number of arguments to tex.setcatcode",
+                        ));
+                    }
+                };
+                let ch = checked_character(ctx, ch_value, MAX_CHARACTER, "setcatcode")?;
+                let code = checked_character(ctx, value, MAX_CATCODE, "setcatcode")?;
+                match table {
+                    None => {
+                        state
+                            .host
+                            .borrow_mut()
+                            .tex_set_global(
+                                TexKind::Catcode,
+                                &TexRegister::Index(ch),
+                                TexValue::Int(code),
+                                global,
+                                protected,
+                            )
+                            .map_err(|message| lua_error(ctx, message))?;
+                    }
+                    Some(table) => {
+                        if !(0..=CATCODE_TABLE_MAX).contains(&table) {
+                            return Err(lua_error(
+                                ctx,
+                                format!(
+                                    "incorrect catcode table value {table} for tex.setcatcode()"
+                                ),
+                            ));
+                        }
+                        let active = match state.host.borrow_mut().tex_get_named("catcodetable") {
+                            Ok(TexValue::Int(active)) => Some(active),
+                            _ => None,
+                        };
+                        if active == Some(table) {
+                            state
+                                .host
+                                .borrow_mut()
+                                .tex_set_global(
+                                    TexKind::Catcode,
+                                    &TexRegister::Index(ch),
+                                    TexValue::Int(code),
+                                    global,
+                                    protected,
+                                )
+                                .map_err(|message| lua_error(ctx, message))?;
+                        } else {
+                            let handled = state
+                                .host
+                                .borrow_mut()
+                                .tex_set_catcode_in_table(table, ch, code, global, protected)
+                                .map_err(|message| lua_error(ctx, message))?;
+                            if !handled {
+                                let table = u16::try_from(table).map_err(|_| {
+                                    lua_error(ctx, "invalid catcode table id")
+                                })?;
+                                state
+                                    .catcode_tables
+                                    .borrow_mut()
+                                    .set(table, ch, code as u8)
+                                    .map_err(|message| lua_error(ctx, message))?;
+                                state.catcode_tables.borrow_mut().mark_valid(table);
+                            }
+                        }
+                    }
+                }
+                Ok(CallbackReturn::Return)
+            }
+        }),
+    );
 }
 
 fn install_helpers<'gc>(ctx: Context<'gc>, tex: Table<'gc>, state: &Rc<TexState>) {
@@ -1357,9 +1653,13 @@ fn install_helpers<'gc>(ctx: Context<'gc>, tex: Table<'gc>, state: &Rc<TexState>
         (TexKind::Mathcode, "getmathcode", "setmathcode"),
         (TexKind::Delcode, "getdelcode", "setdelcode"),
     ] {
+        if kind == TexKind::Catcode {
+            continue;
+        }
         tex.set_field(ctx, get_name, get_kind_callback(ctx, state, kind));
         tex.set_field(ctx, set_name, set_kind_callback(ctx, state, kind));
     }
+    install_catcode_callbacks(ctx, tex, state);
 
     // `tex.lists` is a keyed table; `tex.nest` is an array of nest levels.
     let lists = Table::new(&ctx);
@@ -1502,6 +1802,14 @@ fn install_helpers<'gc>(ctx: Context<'gc>, tex: Table<'gc>, state: &Rc<TexState>
                 let value = match name.as_str() {
                     "luatexversion" => TexValue::Int(LUATEX_VERSION),
                     "luatexrevision" => TexValue::String(LUATEX_REVISION.to_string()),
+                    "inputlineno" => {
+                        let line = state
+                            .host
+                            .borrow_mut()
+                            .tex_input_line_no()
+                            .map_err(|message| lua_error(ctx, message))?;
+                        TexValue::Int(line)
+                    }
                     _ => {
                         if let Some((kind, register)) = parse_register_name(&name) {
                             state
@@ -1530,25 +1838,41 @@ fn install_helpers<'gc>(ctx: Context<'gc>, tex: Table<'gc>, state: &Rc<TexState>
             let state = Rc::clone(state);
             move |ctx, _, mut stack| {
                 let args = args_of(&mut stack);
+                let mut global = false;
+                let mut name_index = 0usize;
+                if let Some(Value::String(flag)) = args.first().copied() {
+                    if flag.as_bytes() == b"global" && args.len() >= 3 {
+                        global = true;
+                        name_index = 1;
+                    }
+                }
                 let name = args
-                    .first()
+                    .get(name_index)
                     .copied()
                     .and_then(string_of)
                     .ok_or_else(|| lua_error(ctx, "string expected for tex.set"))?;
-                let raw = args.get(1).copied().unwrap_or(Value::Nil);
+                let raw = args
+                    .get(name_index + 1)
+                    .copied()
+                    .unwrap_or(Value::Nil);
+                if name == "inputlineno" {
+                    // A read-only last item: LuaTeX accepts the assignment
+                    // and leaves the value alone.
+                    return Ok(CallbackReturn::Return);
+                }
                 if let Some((kind, register)) = parse_register_name(&name) {
                     let converted = value_to_tex_value(ctx, kind, raw)?;
                     state
                         .host
                         .borrow_mut()
-                        .tex_set(kind, &register, converted)
+                        .tex_set_global(kind, &register, converted, global, false)
                         .map_err(|message| lua_error(ctx, message))?;
                 } else {
-                    let converted = value_to_generic_tex(ctx, raw)?;
+                    let converted = lua_value_to_named_tex(ctx, raw)?;
                     state
                         .host
                         .borrow_mut()
-                        .tex_set_named(&name, converted)
+                        .tex_set_named_global(&name, converted, global)
                         .map_err(|message| lua_error(ctx, message))?;
                 }
                 Ok(CallbackReturn::Return)
@@ -1958,6 +2282,11 @@ fn install_helpers<'gc>(ctx: Context<'gc>, tex: Table<'gc>, state: &Rc<TexState>
                 let args = args_of(&mut stack);
                 let key = args.get(1).copied().and_then(string_of);
                 let value = match key {
+                    Some(key) if key == "inputlineno" => state
+                        .host
+                        .borrow_mut()
+                        .tex_input_line_no()
+                        .map_or(Value::Nil, Value::Integer),
                     Some(key) => state
                         .host
                         .borrow_mut()
@@ -1966,6 +2295,47 @@ fn install_helpers<'gc>(ctx: Context<'gc>, tex: Table<'gc>, state: &Rc<TexState>
                     None => Value::Nil,
                 };
                 stack.push_back(value);
+                Ok(CallbackReturn::Return)
+            }
+        }),
+    );
+    meta.set_field(
+        ctx,
+        "__newindex",
+        Callback::from_fn(&ctx, {
+            let state = Rc::clone(state);
+            move |ctx, _, mut stack| {
+                let args = args_of(&mut stack);
+                let key_value = args.get(1).copied().unwrap_or(Value::Nil);
+                let raw = args.get(2).copied().unwrap_or(Value::Nil);
+                let Some(key) = string_of(key_value) else {
+                    if let Some(Value::Table(table)) = args.first().copied() {
+                            let _ = table.set_raw(&ctx, key_value, raw);
+                    }
+                    return Ok(CallbackReturn::Return);
+                };
+                let converted = if key == "catcodetable" {
+                    value_to_tex_value(ctx, TexKind::Count, raw)?
+                } else {
+                    lua_value_to_named_tex(ctx, raw)?
+                };
+                let result = state
+                    .host
+                    .borrow_mut()
+                    .tex_set_named(&key, converted);
+                if let Err(message) = result {
+                    let fallback = key != "catcodetable"
+                        && (message.contains("unknown eqtb name")
+                            || message.contains("not host-settable")
+                            || message.contains("requires a host hook"));
+                    if fallback {
+                        if let Some(Value::Table(table)) = args.first().copied() {
+                        let _ = table.set_raw(&ctx, key_value, raw);
+                        }
+                    } else {
+                        return Err(lua_error(ctx, message));
+                    }
+                }
                 Ok(CallbackReturn::Return)
             }
         }),

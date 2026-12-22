@@ -280,6 +280,83 @@ pub trait Host {
         Err(no_host(&format!("tex.set({name})")))
     }
 
+    /// `tex.set("global", name, value)`: an assignment at the outermost
+    /// grouping level instead of the current one.
+    fn tex_set_named_global(
+        &mut self,
+        name: &str,
+        value: TexValue,
+        _global: bool,
+    ) -> Result<(), String> {
+        self.tex_set_named(name, value)
+    }
+
+    /// The current input line for `tex.inputlineno` / `tex.get("inputlineno")`.
+    ///
+    /// A host snapshot should carry the line of the input being read; a host
+    /// that exposes it as a named eqtb value gets the fallback.
+    fn tex_input_line_no(&mut self) -> Result<i64, String> {
+        match self.tex_get_named("inputlineno")? {
+            TexValue::Int(line) => Ok(line),
+            TexValue::String(text) => text.trim().parse::<i64>().map_err(|_| {
+                format!("prelum-lua: tex.inputlineno is not a number: {text}")
+            }),
+            TexValue::Glue(_) | TexValue::List(_) | TexValue::Map(_) | TexValue::Nil => {
+                Err("prelum-lua: tex.inputlineno is not a number".to_string())
+            }
+        }
+    }
+
+    /// Whether `table` is an initialised catcode table
+    /// (`valid_catcode_table`).  Desk-checking hosts only know the active
+    /// table number; a host that owns the engine's tables overrides this.
+    fn tex_catcode_table_valid(&mut self, table: i64) -> bool {
+        if table == 0 {
+            return true;
+        }
+        matches!(
+            self.tex_get_named("catcodetable"),
+            Ok(TexValue::Int(active)) if active == table
+        )
+    }
+
+    /// `tex.getcatcode(table, ch)` for an explicit table id.
+    ///
+    /// The default answers from the active table when it is the one asked
+    /// for, and otherwise returns LuaTeX's uninitialised-tree default
+    /// (catcode 12).  A host with per-table state should override this.
+    fn tex_get_catcode_in_table(&mut self, table: i64, ch: i64) -> Result<i64, String> {
+        match self.tex_get_named("catcodetable")? {
+            TexValue::Int(active) if active == table => {
+                match self.tex_get(TexKind::Catcode, &TexRegister::Index(ch))? {
+                    TexValue::Int(code) => Ok(code),
+                    _ => Ok(12),
+                }
+            }
+            _ => Ok(12),
+        }
+    }
+
+    /// `tex.setcatcode([global,] table, ch, code)` for an explicit table id.
+    ///
+    /// Returns `Ok(true)` when the host applied the write; `Ok(false)` tells
+    /// the interpreter to keep it in its bounded local catcode-table store.
+    fn tex_set_catcode_in_table(
+        &mut self,
+        table: i64,
+        ch: i64,
+        _value: i64,
+        _global: bool,
+        _protected: bool,
+    ) -> Result<bool, String> {
+        if self.tex_catcode_table_valid(table) {
+            // A valid table the host does not know how to write must not
+            // silently succeed as a local-only mutation.
+            return Err(no_host(&format!("tex.setcatcode({table},{ch})")));
+        }
+        Ok(false)
+    }
+
     /// A `tex.*` operation with no dedicated argument shape.
     fn tex_call(&mut self, name: &str, _args: &[TexValue]) -> Result<TexValue, String> {
         Err(no_host(&format!("tex.{name}")))
