@@ -5,11 +5,11 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use piccolo::{
-    Callback, CallbackReturn, Closure, Executor, IntoValue, Lua as State, StashedClosure,
-    String as LuaString, Value,
+    Callback, CallbackReturn, Closure, Context, Executor, ExecutorMode, Fuel, IntoValue,
+    Lua as State, RuntimeError, StashedClosure, StashedExecutor, String as LuaString, Value,
 };
 
-use crate::host::{Host, NoHost, SharedHost};
+use crate::host::{Host, NoHost, SharedHost, TokenScanRequest, TokenScanValue};
 use crate::roots::Roots;
 use crate::{BoxMove, Chunk, ChunkDestination, Error, Input, Output};
 
@@ -94,25 +94,34 @@ local function append_value(segments, value, with_newline)
     if with_newline then segments[#segments + 1] = {newline, false} end
   end
 end
-local function emit(text, other, to_transcript, selector)
-  sink(text, other and true or false, to_transcript and true or false, selector)
+local function emit(text, other, to_transcript, selector, catcode)
+  sink(
+    text,
+    other and true or false,
+    to_transcript and true or false,
+    selector,
+    catcode
+  )
 end
-local function emit_segments(segments, other, to_transcript, selector)
+local function emit_segments(segments, other, to_transcript, selector, catcode)
   local buffer = {}
   local buffer_token = nil
   local function flush()
     if #buffer > 0 then
       local flag = other
       local chunk_selector = selector
+      local chunk_catcode = catcode
       if buffer_token then
         flag = false
         chunk_selector = nil
+        chunk_catcode = nil
       end
       sink(
         table.concat(buffer),
         flag and true or false,
         to_transcript and true or false,
-        chunk_selector
+        chunk_selector,
+        chunk_catcode
       )
       buffer = {}
       buffer_token = nil
@@ -127,7 +136,13 @@ local function emit_segments(segments, other, to_transcript, selector)
   end
   flush()
   if #segments == 0 then
-    sink("", other and true or false, to_transcript and true or false, selector)
+    sink(
+      "",
+      other and true or false,
+      to_transcript and true or false,
+      selector,
+      catcode
+    )
   end
 end
 local function output_selector(...)
@@ -160,7 +175,7 @@ function tex.print(...)
   for i = start, count do
     append_value(segments, (select(i, ...)), true)
   end
-  emit_segments(segments, false, false, selector)
+  emit_segments(segments, false, false, selector, nil)
 end
 function tex.sprint(...)
   local selector, start, count = output_selector(...)
@@ -168,14 +183,14 @@ function tex.sprint(...)
   for i = start, count do
     append_value(segments, (select(i, ...)), false)
   end
-  emit_segments(segments, false, false, selector)
+  emit_segments(segments, false, false, selector, nil)
 end
 function tex.write(...)
   local segments = {}
   for i = 1, select('#', ...) do
     append_value(segments, (select(i, ...)), false)
   end
-  emit_segments(segments, true, false, nil)
+  emit_segments(segments, true, false, nil, nil)
 end
 -- `tex.box[n]` is a box register.  The eqtb is the engine's, so a chunk is
 -- handed an opaque handle and the move is reported: pgf's graph drawing
@@ -216,14 +231,13 @@ end
 function tex.settoks(register, value)
   tex.toks[register] = value
 end
--- LuaTeX's `tex.cprint` selects a catcode for the printed characters.  An
--- input chunk here carries only "normal" or "other" characters, so catcode
--- 12 maps to the `other` path and every other catcode to the input path.
+-- LuaTeX's `tex.cprint` selects a catcode for the printed characters.  The
+-- chunk carries that catcode so the engine can build tokens with it.
 function tex.cprint(catcode, ...)
   local cat = tonumber(catcode)
-  local other = true
+  local chosen = nil
   if cat ~= nil and cat >= 0 and cat <= 15 then
-    other = (cat == 12)
+    chosen = cat
   end
   local segments = {}
   local count = select('#', ...)
@@ -235,7 +249,7 @@ function tex.cprint(catcode, ...)
       append_value(segments, (select(i, ...)), false)
     end
   end
-  emit_segments(segments, other, false, nil)
+  emit_segments(segments, chosen == nil or chosen == 12, false, nil, chosen)
 end
 -- `tex.tprint` is repeated `tex.sprint(table_id, ...)` calls: the first
 -- numeric slot of each table is the catcode table selector (-1 active, -2
@@ -261,7 +275,7 @@ function tex.tprint(...)
       segments[#segments + 1] = {text, is_token}
       index = index + 1
     end
-    emit_segments(segments, false, false, selector)
+    emit_segments(segments, false, false, selector, nil)
   end
 end
 -- The one node operation pgf's binding needs: a handle for a copy.  A real
@@ -603,19 +617,132 @@ for size = 1, 4 do
     return sio_read(size, true, offset or 1)
   end
 end
--- LuaTeX loads `lua-uni-data` from lpeg at format time; this engine's
--- built-in Lua has no lpeg pattern matcher, so an empty table keeps the
--- expl3 Unicode callbacks loadable (their tables are only consulted when
--- the corresponding Unicode commands run).
+-- The Unicode tables l3kernel reads through `__kernel_codepoint_data:wn`.
+-- The reference loads them through lpeg from the same Unicode data files;
+-- this interpreter has no lpeg, so the three files are parsed with plain
+-- string patterns here.  Ranges in UnicodeData.txt and the property files
+-- are materialised lazily only where the files list entries.
 package.preload['lua-uni-data'] = function()
-  local empty = setmetatable({}, { __index = function() return nil end })
+  local tables = {
+    category = setmetatable({}, { __index = function() return 'Cn' end }),
+    ccc = setmetatable({}, { __index = function() return 0 end }),
+    uppercase = setmetatable({}, { __index = function(_, cp) return cp end }),
+    lowercase = setmetatable({}, { __index = function(_, cp) return cp end }),
+    titlecase = setmetatable({}, { __index = function(_, cp) return cp end }),
+    grapheme = setmetatable({}, { __index = function() return 'Other' end }),
+    wordbreak = setmetatable({}, { __index = function() return 'Other' end }),
+  }
+  local decomposition = {}
+  local function read_all(name)
+    local file = io.open(name, 'r')
+    if not file then return nil end
+    local data = file:read('*a')
+    file:close()
+    return data
+  end
+  local function each_line(data, fn)
+    local pos = 1
+    local len = #data
+    while pos <= len do
+      local nl = string.find(data, '\n', pos, true)
+      local line
+      if nl then
+        line = string.sub(data, pos, nl - 1)
+        pos = nl + 1
+      else
+        line = string.sub(data, pos)
+        pos = len + 1
+      end
+      if string.sub(line, -1) == '\r' then
+        line = string.sub(line, 1, #line - 1)
+      end
+      if line ~= '' then fn(line) end
+    end
+  end
+  local unicode = read_all('UnicodeData.txt')
+  if unicode then
+    local range_start, range_cat, range_ccc, range_upper, range_lower, range_title
+    local function apply(cp, cat, ccc, upper, lower, title)
+      tables.category[cp] = cat
+      tables.ccc[cp] = ccc
+      if upper then tables.uppercase[cp] = upper end
+      if lower then tables.lowercase[cp] = lower end
+      if title then tables.titlecase[cp] = title end
+    end
+    each_line(unicode, function(line)
+      local fields = {}
+      local pos = 1
+      while true do
+        local semi = string.find(line, ';', pos, true)
+        if semi then
+          fields[#fields + 1] = string.sub(line, pos, semi - 1)
+          pos = semi + 1
+        else
+          fields[#fields + 1] = string.sub(line, pos)
+          break
+        end
+      end
+      local cp = tonumber(fields[1], 16)
+      if cp then
+        local name = fields[2] or ''
+        local cat = fields[3] or 'Cn'
+        local ccc = tonumber(fields[4]) or 0
+        local upper = fields[13] ~= '' and tonumber(fields[13], 16) or nil
+        local lower = fields[14] ~= '' and tonumber(fields[14], 16) or nil
+        local title = fields[15] ~= '' and tonumber(fields[15], 16) or nil
+        local decomp = fields[6]
+        if decomp and decomp ~= '' and string.sub(decomp, 1, 1) ~= '<' then
+          local list = {}
+          for hex in string.gmatch(decomp, '%x+') do
+            list[#list + 1] = tonumber(hex, 16)
+          end
+          decomposition[cp] = list
+        end
+        if string.sub(name, 1, 1) == '<'
+          and string.find(name, 'First>', 1, true) then
+          range_start = cp
+          range_cat = cat
+          range_ccc = ccc
+          range_upper = upper
+          range_lower = lower
+          range_title = title
+        elseif string.sub(name, 1, 1) == '<'
+          and string.find(name, 'Last>', 1, true)
+          and range_start then
+          for x = range_start, cp do
+            apply(x, range_cat, range_ccc, range_upper, range_lower, range_title)
+          end
+          range_start = nil
+        else
+          apply(cp, cat, ccc, upper, lower, title)
+        end
+      end
+    end)
+  end
+  local function load_properties(name, target)
+    local data = read_all(name)
+    if not data then return end
+    each_line(data, function(line)
+      local first_hex, last_hex, prop =
+        string.match(line, '^(%x+)%.%.(%x+)%s*;%s*([%w_]+)')
+      if not first_hex then
+        first_hex, prop = string.match(line, '^(%x+)%s*;%s*([%w_]+)')
+        last_hex = first_hex
+      end
+      if first_hex then
+        local first = tonumber(first_hex, 16)
+        local last = tonumber(last_hex, 16)
+        if first and last then
+          for x = first, last do target[x] = prop end
+        end
+      end
+    end)
+  end
+  load_properties('GraphemeBreakProperty.txt', tables.grapheme)
+  load_properties('WordBreakProperty.txt', tables.wordbreak)
   return {
-    tables = {
-      category = empty, ccc = empty, grapheme = empty,
-      uppercase = empty, lowercase = empty, titlecase = empty,
-      wordbreak = empty,
-    },
-    misc = { decomposition_mapping = empty, compatibility_mapping = empty },
+    tables = tables,
+    misc = { decomposition_mapping = decomposition },
   }
 end
 status = status or {
@@ -814,6 +941,9 @@ pub struct Lua {
     cache: Rc<RefCell<ChunkCache>>,
     /// The engine hooks installed for the LuaTeX libraries.
     host: SharedHost,
+    /// The token library state, shared so a scanner callback can suspend and
+    /// be resumed with the engine's answer.
+    token_state: Rc<crate::tokens::TokenState>,
 }
 
 impl Default for Lua {
@@ -890,10 +1020,11 @@ impl Lua {
                     let out = Rc::clone(&out);
                     let selector_state = Rc::clone(&tex_state);
                     Callback::from_fn(&ctx, move |ctx, _, mut stack| {
-                        let (bytes, base_other, to_transcript, selector_value): (
+                        let (bytes, base_other, to_transcript, selector_value, catcode_value): (
                             LuaString,
                             bool,
                             bool,
+                            Value,
                             Value,
                         ) = stack.consume(ctx)?;
                         let selector = match selector_value {
@@ -907,11 +1038,23 @@ impl Lua {
                             ),
                             _ => None,
                         };
+                        let catcode = match catcode_value {
+                            Value::Integer(number) => u8::try_from(number).ok(),
+                            Value::Number(number)
+                                if number.is_finite()
+                                    && number.fract() == 0.0
+                                    && (0.0..=15.0).contains(&number) =>
+                            {
+                                Some(number as u8)
+                            }
+                            _ => None,
+                        };
                         let (other, catcode_table) = selector_state
                             .normalize_output_selector(selector, base_other);
                         out.borrow_mut().push(Chunk {
                             text: bytes.as_bytes().to_vec(),
                             other,
+                            catcode,
                             catcode_table,
                             destination: if to_transcript {
                                 ChunkDestination::Transcript
@@ -1183,6 +1326,7 @@ impl Lua {
             reads_in,
             cache,
             host,
+            token_state,
         }
     }
 
@@ -1200,6 +1344,18 @@ impl Lua {
     ///
     /// [`Error::Raised`] carries Lua's own message -- a syntax error, or a
     /// runtime one -- with the name `\directlua` and the line.
+    /// Tell Lua whether this run is building a format (`status.ini_version`).
+    /// `expl3.lua` adds its `\everyjob` reload only during an ini run, and
+    /// the dumped format then reloads its Lua functions at job start.
+    pub fn set_ini_version(&mut self, ini: bool) {
+        let code = if ini {
+            "status.ini_version = true"
+        } else {
+            "status.ini_version = false"
+        };
+        let _ = self.run(code);
+    }
+
     pub fn run(&self, code: &str) -> Result<Output, Error> {
         self.out.borrow_mut().clear();
         self.defined.borrow_mut().clear();
@@ -1230,16 +1386,186 @@ impl Lua {
         })
     }
 
+    /// Run a chunk, answering `token.scan_*` requests synchronously while
+    /// the interpreter is suspended.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Raised`] carries Lua's own message, or the scanner's.
+    pub fn run_with_scanner(
+        &self,
+        code: &str,
+        scanner: &mut dyn FnMut(&TokenScanRequest) -> Result<TokenScanValue, String>,
+    ) -> Result<Output, Error> {
+        let was_enabled = self.token_state.scan.enabled.replace(true);
+        let saved_pending = self.token_state.scan.pending.borrow_mut().take();
+        let result = self.run_resumable(code, scanner);
+        self.token_state.scan.enabled.set(was_enabled);
+        *self.token_state.scan.pending.borrow_mut() = saved_pending;
+        result
+    }
+
+    /// Call a registered function, answering `token.scan_*` requests while
+    /// it is suspended.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Raised`] carries Lua's own message, or the scanner's.
+    pub fn run_function_with_scanner(
+        &self,
+        id: i32,
+        bytecode: bool,
+        scanner: &mut dyn FnMut(&TokenScanRequest) -> Result<TokenScanValue, String>,
+    ) -> Result<Output, Error> {
+        let code = if bytecode {
+            format!(
+                "local f = lua.bytecode[{id}]; if type(f) == 'string' then f = load(f) end; if type(f) == 'function' then f({id}) end"
+            )
+        } else {
+            format!(
+                "local t = lua.get_functions_table(); local f = t[{id}]; if type(f) == 'function' then f({id}) end"
+            )
+        };
+        self.run_with_scanner(&code, scanner)
+    }
+
+    fn run_resumable(
+        &self,
+        code: &str,
+        scanner: &mut dyn FnMut(&TokenScanRequest) -> Result<TokenScanValue, String>,
+    ) -> Result<Output, Error> {
+        let saved_out = std::mem::take(&mut *self.out.borrow_mut());
+        let saved_defined = std::mem::take(&mut *self.defined.borrow_mut());
+        let saved_moved = std::mem::take(&mut *self.moved.borrow_mut());
+        let saved_toks = std::mem::take(&mut *self.toks_out.borrow_mut());
+        let saved_reads = std::mem::take(&mut *self.reads_out.borrow_mut());
+        let saved_ops = self.node_state.take_ops();
+        let result = self.run_resumable_inner(code, scanner);
+        *self.out.borrow_mut() = saved_out;
+        *self.defined.borrow_mut() = saved_defined;
+        *self.moved.borrow_mut() = saved_moved;
+        *self.toks_out.borrow_mut() = saved_toks;
+        *self.reads_out.borrow_mut() = saved_reads;
+        self.node_state.restore_ops(saved_ops);
+        result
+    }
+
+    fn run_resumable_inner(
+        &self,
+        code: &str,
+        scanner: &mut dyn FnMut(&TokenScanRequest) -> Result<TokenScanValue, String>,
+    ) -> Result<Output, Error> {
+        enum Step {
+            Continue,
+            Finished,
+            Scan(TokenScanRequest, Option<i64>),
+            Failed(String),
+        }
+
+        self.out.borrow_mut().clear();
+        self.defined.borrow_mut().clear();
+        self.moved.borrow_mut().clear();
+        self.node_state.clear_ops();
+        self.toks_out.borrow_mut().clear();
+        self.reads_out.borrow_mut().clear();
+        let exec: StashedExecutor = self
+            .state
+            .borrow_mut()
+            .try_enter(|ctx| {
+                let closure = load_cached(ctx, &self.cache, "\\directlua", code.as_bytes())?;
+                let exec = Executor::start(ctx, closure.into(), ());
+                Ok(ctx.stash(exec))
+            })
+            .map_err(|error| Error::Raised(error.to_string()))?;
+        loop {
+            let step = self
+                .state
+                .borrow_mut()
+                .try_enter(|ctx| {
+                    let executor = ctx.fetch(&exec);
+                    let mut fuel = Fuel::with(4096);
+                    let done = executor
+                        .step(ctx, &mut fuel)
+                        .map_err(RuntimeError::new)?;
+                    if !done {
+                        return Ok(Step::Continue);
+                    }
+                    match executor.mode() {
+                        ExecutorMode::Result => {
+                            let result = executor
+                                .take_result::<()>(ctx)
+                                .map_err(RuntimeError::new)?;
+                            match result {
+                                Ok(()) => {
+                                    if let Some((request, extra)) = self
+                                        .token_state
+                                        .scan
+                                        .pending
+                                        .borrow_mut()
+                                        .take()
+                                    {
+                                        Ok(Step::Scan(request, extra))
+                                    } else {
+                                        Ok(Step::Finished)
+                                    }
+                                }
+                                Err(error) => Ok(Step::Failed(error.to_string())),
+                            }
+                        }
+                        ExecutorMode::Suspended => {
+                            if let Some((request, extra)) =
+                                self.token_state.scan.pending.borrow_mut().take()
+                            {
+                                Ok(Step::Scan(request, extra))
+                            } else {
+                                Ok(Step::Finished)
+                            }
+                        }
+                        ExecutorMode::Stopped => Ok(Step::Finished),
+                        mode => Ok(Step::Failed(format!("bad executor mode: {mode:?}"))),
+                    }
+                })
+                .map_err(|error| Error::Raised(error.to_string()))?;
+            match step {
+                Step::Continue => continue,
+                Step::Finished => break,
+                Step::Failed(message) => return Err(Error::Raised(message)),
+                Step::Scan(request, extra) => {
+                    let value = scanner(&request).map_err(Error::Raised)?;
+                    self.state
+                        .borrow_mut()
+                        .try_enter(|ctx: Context<'_>| {
+                            let executor = ctx.fetch(&exec);
+                            let args = self.token_state.scan_args(ctx, value, extra);
+                            executor
+                                .resume(ctx, args)
+                                .map_err(RuntimeError::new)?;
+                            Ok(())
+                        })
+                        .map_err(|error| Error::Raised(error.to_string()))?;
+                }
+            }
+        }
+        Ok(Output {
+            chunks: core::mem::take(&mut *self.out.borrow_mut()),
+            primitives: core::mem::take(&mut *self.defined.borrow_mut()),
+            boxes: core::mem::take(&mut *self.moved.borrow_mut()),
+            node_ops: self.node_state.take_ops(),
+            toks: core::mem::take(&mut *self.toks_out.borrow_mut()),
+            reads: core::mem::take(&mut *self.reads_out.borrow_mut()),
+        })
+    }
+
     /// Hand the interpreter the state a chunk may read: the token registers,
     /// as `\the\toks<n>` prints them.  A read cannot be deferred -- the value
     /// is used inside the chunk -- so the engine snapshots before running.
-    pub fn prime(&mut self, input: &Input) {
+    pub fn prime(&self, input: &Input) {
         self.toks_in.borrow_mut().clone_from(&input.toks);
         self.reads_in.borrow_mut().clone_from(&input.reads);
     }
 
     /// Hand the interpreter state by ownership, without cloning it.
-    pub fn prime_owned(&mut self, input: Input) {
+    pub fn prime_owned(&self, input: Input) {
         let Input { toks, reads } = input;
         *self.toks_in.borrow_mut() = toks;
         *self.reads_in.borrow_mut() = reads;

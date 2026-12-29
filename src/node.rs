@@ -318,6 +318,10 @@ impl NodeState {
     pub(crate) fn take_ops(&self) -> Vec<NodeOp> {
         core::mem::take(&mut *self.ops.borrow_mut())
     }
+
+    pub(crate) fn restore_ops(&self, ops: Vec<NodeOp>) {
+        *self.ops.borrow_mut() = ops;
+    }
 }
 
 fn lua_error<'gc>(ctx: Context<'gc>, message: impl Into<String>) -> LuaError<'gc> {

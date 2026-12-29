@@ -140,6 +140,8 @@ pub struct Chunk {
     pub text: Vec<u8>,
     /// Whether they are other characters, as `tex.write` writes them.
     pub other: bool,
+    /// The catcode `tex.cprint` asked for each character, when it named one.
+    pub catcode: Option<u8>,
     /// The positive catcode table `tex.print(table, ...)` selected, when it
     /// named an initialised table.  `None` is the active table (or the
     /// detokenized `-2` selector, which `other` records).

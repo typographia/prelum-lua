@@ -953,7 +953,7 @@ fn rule_success_a_token_register_is_read_and_written() {
     use prelum_lua::Input;
     // The read side is a snapshot the engine hands over: a value inside the
     // chunk, because a read cannot be deferred.
-    let mut lua = Lua::new();
+    let lua = Lua::new();
     lua.prime(&Input {
         toks: vec![(0, "from TeX".to_string())],
         reads: Vec::new(),
@@ -999,7 +999,7 @@ fn rule_success_a_machine_read_is_recorded_and_replayed() {
     assert!(output.reads[0].1.is_some(), "a clock read has a value");
 
     // A replay answers from the record instead of reading again.
-    let mut replay = Lua::new();
+    let replay = Lua::new();
     replay.prime(&Input {
         toks: Vec::new(),
         reads: vec![
@@ -1030,7 +1030,7 @@ fn rule_success_a_machine_read_is_recorded_and_replayed() {
 #[test]
 fn repeated_machine_reads_replay_in_order() {
     use prelum_lua::Input;
-    let mut replay = Lua::new();
+    let replay = Lua::new();
     replay.prime(&Input {
         toks: Vec::new(),
         reads: vec![
@@ -1046,7 +1046,7 @@ fn repeated_machine_reads_replay_in_order() {
     assert_eq!(output.reads[0].1.as_deref(), Some("0.5"));
     assert_eq!(output.reads[1].1.as_deref(), Some("1.5"));
 
-    let mut replay = Lua::new();
+    let replay = Lua::new();
     replay.prime(&Input {
         toks: Vec::new(),
         reads: vec![
@@ -1079,7 +1079,7 @@ fn os_date_without_timestamp_is_recorded_and_replayed() {
     assert!(fresh.reads[0].1.is_some());
     assert_eq!(text(&fresh).len(), 4, "a four-digit year");
 
-    let mut replay = Lua::new();
+    let replay = Lua::new();
     replay.prime(&Input {
         toks: Vec::new(),
         reads: vec![("os.date".to_string(), Some("0".to_string()))],
@@ -1108,7 +1108,7 @@ fn a_recorded_getenv_is_replayed_by_name() {
         )]
     );
 
-    let mut replay = Lua::new();
+    let replay = Lua::new();
     replay.prime(&Input {
         toks: Vec::new(),
         reads: vec![(

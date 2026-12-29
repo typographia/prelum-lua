@@ -32,6 +32,37 @@ impl Lua {
         Err(Error::Unavailable)
     }
 
+    /// Always [`Error::Unavailable`].
+    ///
+    /// # Errors
+    ///
+    /// Always.
+    pub fn run_with_scanner(
+        &self,
+        _code: &str,
+        _scanner: &mut dyn FnMut(
+            &crate::host::TokenScanRequest,
+        ) -> Result<crate::host::TokenScanValue, String>,
+    ) -> Result<Output, Error> {
+        Err(Error::Unavailable)
+    }
+
+    /// Always [`Error::Unavailable`].
+    ///
+    /// # Errors
+    ///
+    /// Always.
+    pub fn run_function_with_scanner(
+        &self,
+        _id: i32,
+        _bytecode: bool,
+        _scanner: &mut dyn FnMut(
+            &crate::host::TokenScanRequest,
+        ) -> Result<crate::host::TokenScanValue, String>,
+    ) -> Result<Output, Error> {
+        Err(Error::Unavailable)
+    }
+
     /// Hand the interpreter the state a chunk may read.  Without an
     /// interpreter there is nothing to hand it to, and nothing reads it.
     pub fn prime(&mut self, _input: &crate::Input) {}

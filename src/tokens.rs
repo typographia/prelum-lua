@@ -182,10 +182,18 @@ fn max_command_cmd() -> i32 {
     MAX_COMMAND_CMD
 }
 
+/// The state that lets a `token.scan_*` callback suspend the interpreter
+/// and have the engine answer the scan while it is suspended.
+pub(crate) struct ScanYield {
+    pub(crate) enabled: Cell<bool>,
+    pub(crate) pending: RefCell<Option<(TokenScanRequest, Option<i64>)>>,
+}
+
 pub(crate) struct TokenState {
     host: SharedHost,
     meta: RefCell<Option<piccolo::StashedTable>>,
     next_id: Cell<i64>,
+    pub(crate) scan: Rc<ScanYield>,
 }
 
 impl TokenState {
@@ -194,7 +202,54 @@ impl TokenState {
             host,
             meta: RefCell::new(None),
             next_id: Cell::new(1),
+            scan: Rc::new(ScanYield {
+                enabled: Cell::new(false),
+                pending: RefCell::new(None),
+            }),
         })
+    }
+
+    /// Convert a scanner answer into the values returned to the suspended
+    /// Lua callback.
+    pub(crate) fn scan_args<'gc>(
+        &self,
+        ctx: Context<'gc>,
+        value: TokenScanValue,
+        extra: Option<i64>,
+    ) -> piccolo::Variadic<Vec<Value<'gc>>> {
+        let mut values = Vec::new();
+        if let TokenScanValue::Dimen { value, order } = value {
+            values.push(Value::Integer(value));
+            if extra.unwrap_or(0) != 0 {
+                values.push(Value::Integer(order));
+            }
+            return piccolo::Variadic(values);
+        }
+        match value {
+            TokenScanValue::Nil => values.push(Value::Nil),
+            TokenScanValue::Bool(flag) => values.push(Value::Boolean(flag)),
+            TokenScanValue::Int(number) => values.push(Value::Integer(number)),
+            TokenScanValue::Float(number) => values.push(Value::Number(number)),
+            TokenScanValue::String(bytes) => {
+                values.push(ctx.intern(&bytes).into_value(ctx))
+            }
+            TokenScanValue::Token(token) => values.push(self.value(ctx, token)),
+            TokenScanValue::Tokens(tokens) => {
+                let table = Table::new(&ctx);
+                for (index, token) in tokens.into_iter().enumerate() {
+                    let value = self.value(ctx, token);
+                    let _ = table.set_raw(&ctx, Value::Integer(index as i64 + 1), value);
+                }
+                values.push(table.into_value(ctx));
+            }
+            TokenScanValue::Glue(glue) => values.push(glue_value(ctx, glue)),
+            TokenScanValue::Dimen { .. } => {}
+            TokenScanValue::List(id) => match id {
+                Some(id) => values.push(Value::Integer(i64::from(id))),
+                None => values.push(Value::Nil),
+            },
+        }
+        piccolo::Variadic(values)
     }
 
     fn alloc(&self) -> i64 {
@@ -313,6 +368,13 @@ fn scan_request<'gc>(
     request: TokenScanRequest,
     extra: Option<i64>,
 ) -> Result<CallbackReturn<'gc>, LuaError<'gc>> {
+    if state.scan.enabled.get() {
+        *state.scan.pending.borrow_mut() = Some((request, extra));
+        return Ok(CallbackReturn::Yield {
+            to_thread: None,
+            then: None,
+        });
+    }
     let value = state
         .host
         .borrow_mut()
