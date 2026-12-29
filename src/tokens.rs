@@ -1014,9 +1014,12 @@ pub(crate) fn install<'gc>(ctx: Context<'gc>, state: &Rc<TokenState>) {
             let state = Rc::clone(state);
             move |ctx, _, mut stack| {
                 let args = args_of(&mut stack);
-                let (name_index, value_index, flag_start) = match args.first().copied() {
-                    Some(Value::Integer(_)) | Some(Value::Number(_)) => (1usize, 2usize, 3usize),
-                    _ => (0usize, 1usize, 2usize),
+                let (table, name_index, value_index, flag_start) = match args.first().copied() {
+                    Some(Value::Integer(number)) => (Some(number), 1usize, 2usize, 3usize),
+                    Some(Value::Number(number)) => {
+                        (exact_integer(Value::Number(number)), 1usize, 2usize, 3usize)
+                    }
+                    _ => (None, 0usize, 1usize, 2usize),
                 };
                 let name = args
                     .get(name_index)
@@ -1034,7 +1037,7 @@ pub(crate) fn install<'gc>(ctx: Context<'gc>, state: &Rc<TokenState>) {
                 state
                     .host
                     .borrow_mut()
-                    .token_set_macro(&name, &value, global)
+                    .token_set_macro(table, &name, &value, global)
                     .map_err(|message| lua_error(ctx, message))?;
                 Ok(CallbackReturn::Return)
             }

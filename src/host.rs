@@ -459,6 +459,7 @@ pub trait Host {
 
     fn token_set_macro(
         &mut self,
+        _table: Option<i64>,
         name: &str,
         _value: &str,
         _global: bool,
