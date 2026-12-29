@@ -82,7 +82,14 @@ pub(crate) fn install<'gc>(
             });
             let metadata = name
                 .as_deref()
-                .map(Path::new)
+                .and_then(|key| {
+                    let path = Path::new(key);
+                    if path.is_absolute() {
+                        Some(path.to_path_buf())
+                    } else {
+                        roots.resolve(key)
+                    }
+                })
                 .filter(|path| roots.contains(path))
                 .and_then(|path| std::fs::metadata(path).ok());
             let Some(metadata) = metadata else {

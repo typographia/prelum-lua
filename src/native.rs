@@ -24,7 +24,7 @@ use crate::{BoxMove, Chunk, ChunkDestination, Error, Input, Output};
 /// document (`tex.write` is `sprint` without expansion, and this engine
 /// reads the bytes the same way either way).
 const TEX_LIBRARY: &str = r#"
-local sink, enable, find, find_file, load_module, box_read, box_copy, box_write, box_clear, loadfile, read_file, toks_read, toks_write = ...
+local sink, enable, find, find_file, load_module, box_read, box_copy, box_write, box_clear, loadfile, read_file, toks_read, toks_write, font_current = ...
 __prelum_sink = nil
 -- Piccolo's `ipairs`/`pairs` return only two values.  Lua returns three
 -- (iterator, state, initial control), and compiled code can keep a stale
@@ -585,6 +585,25 @@ function require(name)
   end
   error("module '" .. name .. "' not found:" .. table.concat(messages), 0)
 end
+package.preload['luaotfload-main'] = function()
+  luaotfload = luaotfload or {}
+  function luaotfload.main() end
+  luaotfload.aux = luaotfload.aux or {
+    provides_script = function() return true end,
+    provides_language = function() return true end,
+    provides_feature = function() return true end,
+    get_math_dimension = function() return nil end,
+  }
+  return luaotfload
+end
+font = font or {}
+font.fonts = font.fonts or {}
+function font.id(_) return 0 end
+function font.current() return font_current() end
+function font.max() return 0 end
+function font.frozen(_) return nil end
+function font.getfont(_) return nil end
+function font.read_tfm(_, _, _) return nil end
 lua = lua or {}
 lua.name = lua.name or {}
 lua.bytecode = lua.bytecode or {}
@@ -1113,12 +1132,15 @@ impl Lua {
                         let (name, kind): (String, Option<String>) = stack.consume(ctx)?;
                         let kind = kind.unwrap_or_else(|| "lua".to_string());
                         let with_kind = format!("{name}.{kind}");
-                        let found =
-                            roots.resolve(&name).or_else(|| roots.resolve(&with_kind));
+                        let found = if roots.resolve(&name).is_some() {
+                            Some(name)
+                        } else if roots.resolve(&with_kind).is_some() {
+                            Some(with_kind)
+                        } else {
+                            None
+                        };
                         stack.push_back(match found {
-                            Some(path) => {
-                                path.to_string_lossy().into_owned().into_value(ctx)
-                            }
+                            Some(path) => path.into_value(ctx),
                             None => Value::Nil,
                         });
                         Ok(CallbackReturn::Return)
@@ -1273,6 +1295,14 @@ impl Lua {
                         Ok(CallbackReturn::Return)
                     })
                 };
+                let font_current = {
+                    let host = Rc::clone(&host);
+                    Callback::from_fn(&ctx, move |_ctx, _, mut stack| {
+                        let id = host.borrow_mut().font_current();
+                        stack.push_back(Value::Integer(id));
+                        Ok(CallbackReturn::Return)
+                    })
+                };
                 let env = ctx.globals();
                 let closure = Closure::load_with_env(ctx, Some("=tex"), TEX_LIBRARY.as_bytes(), env)?;
                 let exec = Executor::start(
@@ -1292,6 +1322,7 @@ impl Lua {
                         read_file,
                         toks_read,
                         toks_write,
+                        font_current,
                     ),
                 );
                 Ok(ctx.stash(exec))

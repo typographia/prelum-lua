@@ -1251,6 +1251,23 @@ tex.sprint(first, "|", again, "|", require("c.d"), "|", require("pgf.gd.demo"))
 
 #[cfg(feature = "lua")]
 #[test]
+fn lfs_attributes_resolves_relative_kpse_find_file_paths() {
+    let root = Scratch::new("lfs-kpse");
+    root.write("article.cls", b"12345");
+    let lua = Lua::with_roots(&[root.path().to_path_buf()]);
+    let output = lua
+        .run(
+            r#"
+local p = kpse.find_file("article.cls", "tex")
+tex.sprint(tostring(p), "|", tostring(lfs.attributes(p, "size")))
+"#,
+        )
+        .expect("the chunk runs");
+    assert_eq!(text(&output), b"article.cls|5");
+}
+
+#[cfg(feature = "lua")]
+#[test]
 fn sandbox_rejects_parent_absolute_dot_and_backslash_names() {
     let root = Scratch::new("sandbox-root");
     root.write("ok.txt", b"ok");

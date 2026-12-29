@@ -310,6 +310,11 @@ pub trait Host {
         }
     }
 
+    /// The current font id (`font.current()`).
+    fn font_current(&mut self) -> i64 {
+        0
+    }
+
     /// Whether `table` is an initialised catcode table
     /// (`valid_catcode_table`).  Desk-checking hosts only know the active
     /// table number; a host that owns the engine's tables overrides this.
